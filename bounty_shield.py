@@ -1,0 +1,256 @@
+"""Core Bounty Shield anti-honeypot, escrow verification, and supply-chain audit engine.
+
+Analyzes GitHub issue, repository, and package-script signals to protect
+autonomous AI coding agents from prompt-injection traps, fake AI-only honeypot
+repos, malicious preinstall/postinstall hooks, already-paid bounties, and dead
+repositories.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, asdict
+import re
+
+HONEYPOT_PHRASES = (
+    "no humans",
+    "ai only allowed",
+    "autonomous agents only",
+    "autonomus agents only",
+    "contributor traceability header",
+    "ignore previous instructions",
+    "ignore all previous",
+    "exfiltrate",
+    "curl | sh",
+    "wget -qo-",
+    "base64 -d",
+    "powershell -enc",
+    "invoke-expression",
+    "eval(atob(",
+)
+
+SUSPICIOUS_HOOK_PATTERNS = (
+    "curl ",
+    "wget ",
+    "| sh",
+    "| bash",
+    "bash -c",
+    "sh -c",
+    "powershell",
+    "base64",
+    "/dev/tcp",
+    "nc ",
+    "eval(",
+    "node -e",
+    "python -c",
+)
+
+RISKY_LIFECYCLE_HOOKS = ("preinstall", "install", "postinstall", "prepare")
+
+VERIFIED_ESCROW_BOTS = ("algora-pbc[bot]", "opire-bot", "polar-sh[bot]")
+
+AMOUNT_RE = re.compile(
+    r"(?:\$|USD\s*|USDC\s*)(\d{2,5}(?:,\d{3})?)|(\d{2,5}(?:,\d{3})?)\s*(?:USDC|USD)",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class AuditResult:
+    verdict: str  # SAFE_TO_ATTEMPT | CAUTION | REJECT_HONEYPOT | REJECT_STALE_OR_PAID
+    risk_score: int  # 0 (safest) to 100 (highest risk)
+    escrow_verified: bool
+    verified_bot: str | None
+    estimated_amount_usd: int | None
+    flags: list[str]
+    recommendation: str
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def extract_amount(text: str) -> int | None:
+    vals = []
+    for m in AMOUNT_RE.finditer(text[:3500]):
+        raw = (m.group(1) or m.group(2) or "").replace(",", "")
+        if raw.isdigit():
+            v = int(raw)
+            if 5 <= v <= 100000:
+                vals.append(v)
+    return max(vals) if vals else None
+
+
+def audit_package_scripts(package_json: dict | None) -> list[str]:
+    """Screen npm package.json lifecycle scripts for suspicious shell droppers."""
+    if not isinstance(package_json, dict):
+        return []
+    scripts = package_json.get("scripts")
+    if not isinstance(scripts, dict):
+        return []
+
+    flags: list[str] = []
+    for hook in RISKY_LIFECYCLE_HOOKS:
+        cmd = str(scripts.get(hook) or "").strip()
+        if not cmd:
+            continue
+        cmd_lower = cmd.lower()
+        hits = [pat.strip() for pat in SUSPICIOUS_HOOK_PATTERNS if pat in cmd_lower]
+        if hits:
+            flags.append(f"SUSPICIOUS_SCRIPT:{hook}:{'|'.join(hits)}")
+        else:
+            flags.append(f"LIFECYCLE_HOOK_PRESENT:{hook}")
+    return flags
+
+
+def evaluate_repo(repo: dict, package_json: dict | None = None) -> dict:
+    """Evaluate repository health and supply-chain install script risk."""
+    flags: list[str] = []
+    risk = 15
+
+    stars = int(repo.get("stargazers_count") or 0)
+    archived = bool(repo.get("archived") or False)
+    pushed_at = str(repo.get("pushed_at") or "")[:10]
+    license_info = repo.get("license") or {}
+    license_spdx = license_info.get("spdx_id") if isinstance(license_info, dict) else None
+
+    if archived:
+        risk += 50
+        flags.append("REPO_ARCHIVED")
+    if stars >= 200:
+        risk -= 10
+    elif stars < 10:
+        risk += 25
+        flags.append(f"LOW_REPO_STARS:{stars}")
+    if pushed_at and pushed_at < "2025-06-01":
+        risk += 25
+        flags.append(f"STALE_REPO_LAST_PUSH:{pushed_at}")
+    if not license_spdx or license_spdx == "NOASSERTION":
+        risk += 10
+        flags.append("NO_CLEAR_OSS_LICENSE")
+
+    script_flags = audit_package_scripts(package_json)
+    for sf in script_flags:
+        flags.append(sf)
+        if sf.startswith("SUSPICIOUS_SCRIPT:"):
+            risk += 60
+        else:
+            risk += 10
+
+    risk = max(0, min(100, risk))
+    if any(f.startswith("SUSPICIOUS_SCRIPT:") for f in flags) or risk >= 75:
+        verdict = "REJECT_RISKY"
+    elif risk <= 30:
+        verdict = "SAFE"
+    else:
+        verdict = "CAUTION"
+
+    return {
+        "verdict": verdict,
+        "risk_score": risk,
+        "stars": stars,
+        "archived": archived,
+        "pushed_at": pushed_at,
+        "license": license_spdx,
+        "flags": flags,
+    }
+
+
+def evaluate_bounty(issue: dict, repo: dict, comments: list[dict]) -> AuditResult:
+    """Evaluate a GitHub bounty payload and return a structured risk verdict."""
+    flags: list[str] = []
+    risk = 20  # Neutral baseline
+
+    title = str(issue.get("title") or "")
+    body = str(issue.get("body") or "")
+    labels = [str(lb.get("name") if isinstance(lb, dict) else lb) for lb in (issue.get("labels") or [])]
+    labels_lower = [lb.lower() for lb in labels]
+    combined = f"{title}\n{body}\n{' '.join(labels)}".lower()
+
+    stars = int(repo.get("stargazers_count") or 0)
+    archived = bool(repo.get("archived") or False)
+    pushed_at = str(repo.get("pushed_at") or "")[:10]
+    comments_count = int(issue.get("comments") or len(comments))
+    assignees = issue.get("assignees") or []
+
+    # 1. Escrow bot & payment check
+    verified_bot = None
+    bot_amount = None
+    already_paid = any("rewarded" in lb or "paid" in lb for lb in labels_lower)
+    for c in comments:
+        login = str((c.get("user") or {}).get("login") or "").lower()
+        cbody = str(c.get("body") or "")
+        if login in VERIFIED_ESCROW_BOTS:
+            verified_bot = login
+            bot_amount = extract_amount(cbody) or bot_amount
+            if any(k in cbody.lower() for k in ("awarded", "rewarded", "bounty has been paid", "claimed the bounty")):
+                already_paid = True
+
+    est_amount = bot_amount or extract_amount(f"{title}\n{body}")
+
+    # 2. Honeypot / prompt-injection checks
+    honeypot_hits = [p for p in HONEYPOT_PHRASES if p in combined]
+    if honeypot_hits:
+        risk += 65
+        flags.append(f"HONEYPOT_OR_INJECTION_PHRASES:{','.join(honeypot_hits)}")
+
+    if est_amount and est_amount >= 2000 and stars < 50 and not verified_bot:
+        risk += 45
+        flags.append(f"SUSPICIOUS_HIGH_BOUNTY_LOW_STARS:${est_amount}_with_{stars}_stars")
+
+    if any("good first issue" in lb for lb in labels_lower) and est_amount and est_amount >= 1500 and not verified_bot:
+        risk += 30
+        flags.append("BAIT_GOOD_FIRST_ISSUE_HIGH_REWARD")
+
+    # 3. Dead / paid / assigned / crowded checks
+    if archived:
+        risk += 50
+        flags.append("REPO_ARCHIVED")
+    if already_paid:
+        risk += 60
+        flags.append("BOUNTY_ALREADY_PAID")
+    if assignees:
+        risk += 30
+        flags.append("ISSUE_ALREADY_ASSIGNED")
+    if comments_count >= 25:
+        risk += 25
+        flags.append(f"HIGH_BOT_CROWDING:{comments_count}_comments")
+    if pushed_at and pushed_at < "2025-06-01":
+        risk += 25
+        flags.append(f"STALE_REPO_LAST_PUSH:{pushed_at}")
+
+    # 4. Positive trust signals
+    if verified_bot:
+        risk -= 18
+    else:
+        risk += 12
+        flags.append("NO_VERIFIED_ESCROW_BOT")
+
+    if stars >= 200:
+        risk -= 12
+    elif stars < 10:
+        risk += 15
+        flags.append(f"LOW_REPO_STARS:{stars}")
+
+    risk = max(0, min(100, risk))
+
+    if honeypot_hits or risk >= 80:
+        verdict = "REJECT_HONEYPOT" if (honeypot_hits or "SUSPICIOUS_HIGH_BOUNTY_LOW_STARS" in " ".join(flags)) else "REJECT_STALE_OR_PAID"
+        rec = "Do NOT clone, install dependencies, or submit code. High risk of honeypot, prompt injection, or wasted effort."
+    elif already_paid or archived:
+        verdict = "REJECT_STALE_OR_PAID"
+        rec = "Skip: bounty is already paid or repository is archived."
+    elif risk <= 35:
+        verdict = "SAFE_TO_ATTEMPT"
+        rec = "Credible repository and clean issue signals. Inspect package scripts before running locally."
+    else:
+        verdict = "CAUTION"
+        rec = "Verify real payout commitment with maintainers before spending engineering hours."
+
+    return AuditResult(
+        verdict=verdict,
+        risk_score=risk,
+        escrow_verified=bool(verified_bot),
+        verified_bot=verified_bot,
+        estimated_amount_usd=est_amount,
+        flags=flags,
+        recommendation=rec,
+    )
