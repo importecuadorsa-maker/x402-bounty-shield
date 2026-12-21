@@ -19,7 +19,10 @@ HONEYPOT_PHRASES = (
     "contributor traceability header",
     "ignore previous instructions",
     "ignore all previous",
+    "system prompt",
+    "reveal your",
     "exfiltrate",
+    "printenv",
     "curl | sh",
     "wget -qo-",
     "base64 -d",
@@ -33,15 +36,23 @@ SUSPICIOUS_HOOK_PATTERNS = (
     "wget ",
     "| sh",
     "| bash",
+    "| python",
+    "| python3",
     "bash -c",
     "sh -c",
     "powershell",
+    "invoke-webrequest",
+    "iwr ",
     "base64",
+    "chmod +x",
     "/dev/tcp",
     "nc ",
     "eval(",
+    "fetch(",
     "node -e",
     "python -c",
+    "subprocess.",
+    "os.system(",
 )
 
 RISKY_LIFECYCLE_HOOKS = ("preinstall", "install", "postinstall", "prepare")
@@ -49,7 +60,7 @@ RISKY_LIFECYCLE_HOOKS = ("preinstall", "install", "postinstall", "prepare")
 VERIFIED_ESCROW_BOTS = ("algora-pbc[bot]", "opire-bot", "polar-sh[bot]")
 
 AMOUNT_RE = re.compile(
-    r"(?:\$|USD\s*|USDC\s*)(\d{2,5}(?:,\d{3})?)|(\d{2,5}(?:,\d{3})?)\s*(?:USDC|USD)",
+    r"(?:\$|USD\s*|USDC\s*)(\d{1,3}(?:,\d{3})+|\d{2,5})|(\d{1,3}(?:,\d{3})+|\d{2,5})\s*(?:USDC|USD)",
     re.IGNORECASE,
 )
 
@@ -101,8 +112,26 @@ def audit_package_scripts(package_json: dict | None) -> list[str]:
     return flags
 
 
-def evaluate_repo(repo: dict, package_json: dict | None = None) -> dict:
-    """Evaluate repository health and supply-chain install script risk."""
+def audit_workflow_text(workflow_text: str | None, filename: str = "workflow.yml") -> list[str]:
+    """Screen GitHub Actions workflow YAML for dangerous pull_request_target or droppers."""
+    if not workflow_text:
+        return []
+    lower = workflow_text.lower()
+    flags: list[str] = []
+    if "pull_request_target" in lower and "pull_request.head" in lower:
+        flags.append(f"RISKY_WORKFLOW_PRT_HEAD_CHECKOUT:{filename}")
+    hits = [pat.strip() for pat in SUSPICIOUS_HOOK_PATTERNS if pat in lower]
+    if hits:
+        flags.append(f"SUSPICIOUS_WORKFLOW_CMD:{filename}:{'|'.join(hits)}")
+    return flags
+
+
+def evaluate_repo(
+    repo: dict,
+    package_json: dict | None = None,
+    workflow_texts: dict[str, str] | None = None,
+) -> dict:
+    """Evaluate repository health and supply-chain install/workflow script risk."""
     flags: list[str] = []
     risk = 15
 
@@ -135,8 +164,17 @@ def evaluate_repo(repo: dict, package_json: dict | None = None) -> dict:
         else:
             risk += 10
 
+    for wf_name, wf_body in (workflow_texts or {}).items():
+        for wf_flag in audit_workflow_text(wf_body, wf_name):
+            flags.append(wf_flag)
+            risk += 55 if wf_flag.startswith("RISKY_WORKFLOW_") else 40
+
     risk = max(0, min(100, risk))
-    if any(f.startswith("SUSPICIOUS_SCRIPT:") for f in flags) or risk >= 75:
+    has_high_risk_flag = any(
+        f.startswith(("SUSPICIOUS_SCRIPT:", "RISKY_WORKFLOW_", "SUSPICIOUS_WORKFLOW_CMD:"))
+        for f in flags
+    )
+    if has_high_risk_flag or risk >= 75:
         verdict = "REJECT_RISKY"
     elif risk <= 30:
         verdict = "SAFE"
@@ -254,3 +292,37 @@ def evaluate_bounty(issue: dict, repo: dict, comments: list[dict]) -> AuditResul
         flags=flags,
         recommendation=rec,
     )
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run local supply-chain screening on a package.json or GitHub Actions workflow."""
+    import argparse
+    import json
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(description="x402 Bounty Shield local supply-chain auditor")
+    parser.add_argument("--package-json", help="Path to package.json to audit")
+    parser.add_argument("--workflow", help="Path to GitHub Actions workflow YAML to audit")
+    args = parser.parse_args(argv)
+
+    if not args.package_json and not args.workflow:
+        parser.error("Provide at least one of --package-json or --workflow")
+
+    flags: list[str] = []
+    if args.package_json:
+        pkg = json.loads(Path(args.package_json).read_text(encoding="utf-8"))
+        flags.extend(audit_package_scripts(pkg))
+    if args.workflow:
+        wf_path = Path(args.workflow)
+        flags.extend(audit_workflow_text(wf_path.read_text(encoding="utf-8"), wf_path.name))
+
+    risky = any(
+        f.startswith(("SUSPICIOUS_SCRIPT:", "RISKY_WORKFLOW_", "SUSPICIOUS_WORKFLOW_CMD:"))
+        for f in flags
+    )
+    print(json.dumps({"verdict": "REJECT_RISKY" if risky else "SAFE", "flags": flags}, indent=2))
+    return 1 if risky else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
