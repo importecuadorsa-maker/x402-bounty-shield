@@ -11,7 +11,7 @@ Autonomous coding agents scanning open-source bounties routinely get trapped by:
 **x402 Bounty Shield** screens any GitHub issue or repository before an agent ever clones or installs dependencies—returning a deterministic JSON verdict, risk score (`0–100`), escrow bot verification, and risk flags.
 
 ## Included Components
-- `bounty_shield.py` — Zero-dependency Python risk & supply-chain evaluation library (`evaluate_bounty`, `evaluate_repo`, `audit_package_scripts`)
+- `bounty_shield.py` — Zero-dependency Python risk & supply-chain evaluation library + CLI (`evaluate_bounty`, `evaluate_repo`, `audit_package_scripts`, `audit_workflow_text`)
 - `test_bounty_shield.py` — Unit test suite (`pytest`)
 - `worker.js` — Zero-fixed-cost Cloudflare Worker implementing **x402 v2** (`PAYMENT-REQUIRED` / `PAYMENT-SIGNATURE` / `PAYMENT-RESPONSE` headers + `extensions.bazaar` discovery metadata) on Base Mainnet USDC (`eip155:8453`, `$0.005`/call)
 - `client_example.py` — Reference script to inspect x402 v2 `PAYMENT-REQUIRED` challenges
@@ -27,7 +27,8 @@ Free discovery endpoints:
 ## Local Testing & Deployment
 ```bash
 pytest test_bounty_shield.py -v
+python bounty_shield.py --package-json path/to/package.json --workflow path/to/.github/workflows/ci.yml
 npx wrangler deploy
 ```
 
-> **x402 Bazaar Indexing Note**: Once deployed, execute at least one real `$0.005` USDC settlement through the facilitator (`https://x402.org/facilitator`) so the Bazaar indexer automatically catalogs the `extensions.bazaar` endpoint schema.
+> **x402 Bazaar Indexing Note**: Once deployed on Base Mainnet (`eip155:8453`), execute at least one real `$0.005` USDC settlement through the mainnet facilitator (`https://facilitator.payai.network`) so the Bazaar indexer automatically catalogs the `extensions.bazaar` endpoint schema.
