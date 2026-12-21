@@ -391,7 +391,7 @@ async function auditGitHubRepo(owner, repo, githubToken) {
 
 const BAZAAR_ISSUE_META = {
   title: "GitHub Bounty Issue Security & Escrow Audit",
-  description: "Screens a GitHub bounty issue for AI-only honeypots, prompt injection, already-paid status, and verified escrow bots ($0.005 USDC on Base).",
+  description: "Returns a risk score, verdict, escrow-bot verification, and honeypot/injection flags for a GitHub bounty issue ($0.005 Base USDC). Use this when evaluating an open GitHub bounty before cloning a repo or investing coding tokens.",
   input: {
     type: "http",
     method: "GET",
@@ -418,7 +418,7 @@ const BAZAAR_ISSUE_META = {
 
 const BAZAAR_REPO_META = {
   title: "GitHub Repository Supply-Chain & Lifecycle Script Audit",
-  description: "Audits a GitHub repository for stars, staleness, license, and malicious npm preinstall/postinstall shell droppers ($0.005 USDC on Base).",
+  description: "Returns repo health, star/staleness signals, license status, and npm preinstall/postinstall dropper flags for a GitHub repository ($0.005 Base USDC). Use this when vetting an unfamiliar repository before installing packages or executing build scripts.",
   input: {
     type: "http",
     method: "GET",
