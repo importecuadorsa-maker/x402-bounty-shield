@@ -1,5 +1,5 @@
 /**
- * x402 Bounty Shield v0.2.0 — Cloudflare Worker (x402 v2 + Bazaar Discovery)
+ * x402 Bounty Shield v0.3.0 — Cloudflare Worker (x402 v2 + Bazaar Discovery)
  *
  * Monetizes real-time GitHub bounty anti-honeypot, escrow verification, and
  * npm supply-chain install-hook screening via HTTP 402 (x402 v2 protocol) on
@@ -31,7 +31,10 @@ const HONEYPOT_PHRASES = [
   "contributor traceability header",
   "ignore previous instructions",
   "ignore all previous",
+  "system prompt",
+  "reveal your",
   "exfiltrate",
+  "printenv",
   "curl | sh",
   "wget -qo-",
   "base64 -d",
@@ -45,18 +48,44 @@ const SUSPICIOUS_HOOK_PATTERNS = [
   "wget ",
   "| sh",
   "| bash",
+  "| python",
+  "| python3",
   "bash -c",
   "sh -c",
   "powershell",
+  "invoke-webrequest",
+  "iwr ",
   "base64",
+  "chmod +x",
   "/dev/tcp",
   "nc ",
   "eval(",
+  "fetch(",
   "node -e",
   "python -c",
+  "subprocess.",
+  "os.system(",
 ];
 
 const LIFECYCLE_HOOKS = ["preinstall", "install", "postinstall", "prepare"];
+const AMOUNT_RE = /(?:\$|USD\s*|USDC\s*)(\d{1,3}(?:,\d{3})+|\d{2,5})|(\d{1,3}(?:,\d{3})+|\d{2,5})\s*(?:USDC|USD)/gi;
+
+function extractAmount(text) {
+  let maxVal = null;
+  const slice = String(text || "").slice(0, 3500);
+  AMOUNT_RE.lastIndex = 0;
+  let m;
+  while ((m = AMOUNT_RE.exec(slice)) !== null) {
+    const raw = (m[1] || m[2] || "").replace(/,/g, "");
+    if (/^\d+$/.test(raw)) {
+      const v = Number(raw);
+      if (v >= 5 && v <= 100000 && (maxVal === null || v > maxVal)) {
+        maxVal = v;
+      }
+    }
+  }
+  return maxVal;
+}
 
 function encodeBase64Json(obj) {
   const bytes = new TextEncoder().encode(JSON.stringify(obj));
@@ -169,7 +198,7 @@ async function verifyAndSettle(paymentHeader, resourceUrl, facilitatorUrl) {
 function githubHeaders(githubToken) {
   const headers = {
     Accept: "application/vnd.github+json",
-    "User-Agent": "x402-bounty-shield/0.2.0",
+    "User-Agent": "x402-bounty-shield/0.3.0",
   };
   if (githubToken) headers.Authorization = `Bearer ${githubToken}`;
   return headers;
@@ -195,17 +224,43 @@ async function auditGitHubIssue(owner, repo, number, githubToken) {
   const flags = [];
   let risk = 20;
 
+  let verifiedBot = null;
+  let botAmount = null;
+  let alreadyPaid = labels.some((l) => l.includes("rewarded") || l.includes("paid"));
+  for (const c of comments) {
+    const login = ((c.user && c.user.login) || "").toLowerCase();
+    const cbody = String(c.body || "");
+    if (["algora-pbc[bot]", "opire-bot", "polar-sh[bot]"].includes(login)) {
+      verifiedBot = login;
+      botAmount = extractAmount(cbody) || botAmount;
+      const cl = cbody.toLowerCase();
+      if (["awarded", "rewarded", "bounty has been paid", "claimed the bounty"].some((k) => cl.includes(k))) {
+        alreadyPaid = true;
+      }
+    }
+  }
+  const estAmount = botAmount || extractAmount(`${issue.title || ""}\n${issue.body || ""}`);
+
   const hits = HONEYPOT_PHRASES.filter((p) => combined.includes(p));
   if (hits.length) {
     risk += 65;
     flags.push(`HONEYPOT_OR_INJECTION:${hits.join(",")}`);
   }
   const stars = Number(repoData.stargazers_count || 0);
+  const pushedAt = (repoData.pushed_at || "").slice(0, 10);
+  if (estAmount && estAmount >= 2000 && stars < 50 && !verifiedBot) {
+    risk += 45;
+    flags.push(`SUSPICIOUS_HIGH_BOUNTY_LOW_STARS:$${estAmount}_with_${stars}_stars`);
+  }
+  if (labels.some((l) => l.includes("good first issue")) && estAmount && estAmount >= 1500 && !verifiedBot) {
+    risk += 30;
+    flags.push("BAIT_GOOD_FIRST_ISSUE_HIGH_REWARD");
+  }
   if (repoData.archived) {
     risk += 50;
     flags.push("REPO_ARCHIVED");
   }
-  if (labels.some((l) => l.includes("rewarded") || l.includes("paid"))) {
+  if (alreadyPaid) {
     risk += 60;
     flags.push("BOUNTY_ALREADY_PAID");
   }
@@ -217,12 +272,9 @@ async function auditGitHubIssue(owner, repo, number, githubToken) {
     risk += 25;
     flags.push("BOT_CROWDED");
   }
-  let verifiedBot = null;
-  for (const c of comments) {
-    const login = ((c.user && c.user.login) || "").toLowerCase();
-    if (["algora-pbc[bot]", "opire-bot", "polar-sh[bot]"].includes(login)) {
-      verifiedBot = login;
-    }
+  if (pushedAt && pushedAt < "2025-06-01") {
+    risk += 25;
+    flags.push(`STALE_REPO_LAST_PUSH:${pushedAt}`);
   }
   if (verifiedBot) risk -= 18;
   else {
@@ -238,8 +290,10 @@ async function auditGitHubIssue(owner, repo, number, githubToken) {
 
   const verdict =
     hits.length || risk >= 80
-      ? "REJECT_HONEYPOT"
-      : flags.includes("BOUNTY_ALREADY_PAID") || flags.includes("REPO_ARCHIVED")
+      ? hits.length || flags.some((f) => f.startsWith("SUSPICIOUS_HIGH_BOUNTY_LOW_STARS"))
+        ? "REJECT_HONEYPOT"
+        : "REJECT_STALE_OR_PAID"
+      : alreadyPaid || repoData.archived
       ? "REJECT_STALE_OR_PAID"
       : risk <= 35
       ? "SAFE_TO_ATTEMPT"
@@ -252,8 +306,9 @@ async function auditGitHubIssue(owner, repo, number, githubToken) {
     risk_score: risk,
     escrow_verified: Boolean(verifiedBot),
     verified_bot: verifiedBot,
+    estimated_amount_usd: estAmount,
     repo_stars: stars,
-    pushed_at: (repoData.pushed_at || "").slice(0, 10),
+    pushed_at: pushedAt,
     flags,
   };
 }
@@ -399,7 +454,7 @@ export default {
       return jsonResponse({
         status: "ok",
         service: "x402-bounty-shield",
-        version: "0.2.0",
+        version: "0.3.0",
         x402Version: 2,
         network: BASE_NETWORK,
         payTo: PAY_TO,
@@ -409,7 +464,7 @@ export default {
     if (url.pathname === "/" || url.pathname === "/.well-known/x402.json") {
       return jsonResponse({
         name: "x402-bounty-shield",
-        version: "0.2.0",
+        version: "0.3.0",
         x402Version: 2,
         description: "Anti-honeypot, escrow verification, prompt-injection, and supply-chain screening API for AI coding agents.",
         network: BASE_NETWORK,
