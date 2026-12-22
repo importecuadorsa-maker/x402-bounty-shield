@@ -211,7 +211,6 @@ function buildPaymentEnvelope(resourceUrl, bazaarMeta) {
     network: BASE_NETWORK,
     asset: BASE_USDC,
     amount: PRICE_ATOMIC,
-    maxAmountRequired: PRICE_ATOMIC,
     payTo: PAY_TO,
     maxTimeoutSeconds: 60,
     extra: { name: "USD Coin", version: "2" },
@@ -249,8 +248,6 @@ async function verifyAndSettle(paymentHeader, resourceUrl, facilitatorUrl) {
     network: BASE_NETWORK,
     asset: BASE_USDC,
     amount: PRICE_ATOMIC,
-    maxAmountRequired: PRICE_ATOMIC,
-    resource: resourceUrl,
     payTo: PAY_TO,
     maxTimeoutSeconds: 60,
     extra: { name: "USD Coin", version: "2" },
@@ -265,7 +262,6 @@ async function verifyAndSettle(paymentHeader, resourceUrl, facilitatorUrl) {
 
   const body = JSON.stringify({
     x402Version: 2,
-    paymentHeader,
     paymentPayload: decodedPayload,
     paymentRequirements,
   });
@@ -275,11 +271,12 @@ async function verifyAndSettle(paymentHeader, resourceUrl, facilitatorUrl) {
     headers: { "Content-Type": "application/json" },
     body,
   });
-  if (verifyRes.ok) {
-    const verifyData = await verifyRes.json();
-    if (verifyData.isValid === false || verifyData.valid === false) {
-      return { ok: false, detail: verifyData };
-    }
+  if (!verifyRes.ok) {
+    return { ok: false, detail: await verifyRes.text() };
+  }
+  const verifyData = await verifyRes.json();
+  if (verifyData.isValid === false || verifyData.valid === false) {
+    return { ok: false, detail: verifyData };
   }
 
   const settleRes = await fetch(`${facilitatorUrl}/settle`, {
@@ -700,7 +697,7 @@ async function handleMcpPost(request, env, facilitatorUrl) {
       result: {
         protocolVersion: "2025-11-25",
         capabilities: { tools: {} },
-        serverInfo: { name: "x402-bounty-shield", version: "0.5.0" },
+        serverInfo: { name: "x402-bounty-shield", version: "0.5.1" },
       },
     });
   }
@@ -786,7 +783,7 @@ export default {
       return jsonResponse({
         status: "ok",
         service: "x402-bounty-shield",
-        version: "0.5.0",
+        version: "0.5.1",
         x402Version: 2,
         mcpEndpoint: `${url.origin}/mcp`,
         network: BASE_NETWORK,
@@ -797,7 +794,7 @@ export default {
     if (url.pathname === "/" || url.pathname === "/.well-known/x402.json" || url.pathname === "/.well-known/agent.json") {
       return jsonResponse({
         name: "x402-bounty-shield",
-        version: "0.5.0",
+        version: "0.5.1",
         x402Version: 2,
         description: "Anti-honeypot, escrow verification, prompt-injection, AI skill auditing, GitHub Actions, and npm/Python supply-chain screening API + Remote MCP for AI coding agents.",
         network: BASE_NETWORK,
