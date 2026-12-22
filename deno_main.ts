@@ -1,5 +1,5 @@
 /**
- * Deno Deploy zero-config HTTPS entrypoint for x402 Bounty Shield v0.5.0.
+ * Deno Deploy zero-config HTTPS entrypoint for x402 Bounty Shield v0.5.1.
  * Reuses the exact Web-Standard fetch() handler from ./worker.js.
  */
 import worker from "./worker.js";
