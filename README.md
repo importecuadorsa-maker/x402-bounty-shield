@@ -11,14 +11,15 @@ Autonomous coding agents scanning open-source bounties routinely get trapped by:
 **x402 Bounty Shield** screens any GitHub issue or repository before an agent ever clones or installs dependencies—returning a deterministic JSON verdict, risk score (`0–100`), escrow bot verification, and risk flags.
 
 ## Included Components
-- `bounty_shield.py` — Zero-dependency Python risk & supply-chain evaluation library + CLI (`evaluate_bounty`, `evaluate_repo`, `audit_package_scripts`, `audit_workflow_text`)
+- `bounty_shield.py` — Zero-dependency Python risk & supply-chain evaluation library + CLI (`evaluate_bounty`, `evaluate_repo`, `audit_package_scripts`, `audit_workflow_text`, `audit_python_build_text`)
 - `test_bounty_shield.py` — Unit test suite (`pytest`)
 - `worker.js` — Zero-fixed-cost Cloudflare Worker implementing **x402 v2** (`PAYMENT-REQUIRED` / `PAYMENT-SIGNATURE` / `PAYMENT-RESPONSE` headers + `extensions.bazaar` discovery metadata) on Base Mainnet USDC (`eip155:8453`, `$0.005`/call)
+- `deno_main.ts` — Zero-config Deno Deploy entrypoint wrapping `worker.js` (no credit card required)
 - `client_example.py` — Reference script to inspect x402 v2 `PAYMENT-REQUIRED` challenges
 
 ## Paid API Endpoints (`$0.005 USDC` on Base `eip155:8453`)
 - `GET /v1/audit/github-issue?owner=<owner>&repo=<repo>&number=<num>` — Audit issue text, prompt injection, escrow bots, and paid/assigned status
-- `GET /v1/audit/github-repo?owner=<owner>&repo=<repo>` — Audit repository health, license, and `package.json` lifecycle scripts (`preinstall`/`postinstall`)
+- `GET /v1/audit/github-repo?owner=<owner>&repo=<repo>` — Audit repository health, license, `package.json` lifecycle scripts (`preinstall`/`postinstall`), `.github/workflows` (`pull_request_target` + droppers), and Python `setup.py`/`pyproject.toml` build hooks
 
 Free discovery endpoints:
 - `GET /.well-known/x402.json` — x402 v2 & Bazaar service manifest
@@ -27,8 +28,9 @@ Free discovery endpoints:
 ## Local Testing & Deployment
 ```bash
 pytest test_bounty_shield.py -v
-python bounty_shield.py --package-json path/to/package.json --workflow path/to/.github/workflows/ci.yml
+python bounty_shield.py --package-json path/to/package.json --workflow path/to/.github/workflows/ci.yml --python-build path/to/setup.py
 npx wrangler deploy
+# Or zero-card Deno Deploy using deno_main.ts
 ```
 
 > **x402 Bazaar Indexing Note**: Once deployed on Base Mainnet (`eip155:8453`), execute at least one real `$0.005` USDC settlement through the mainnet facilitator (`https://facilitator.payai.network`) so the Bazaar indexer automatically catalogs the `extensions.bazaar` endpoint schema.
