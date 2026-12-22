@@ -238,13 +238,14 @@ Run `pytest -v` before opening a PR. Never hardcode API keys.
     assert main(["--skill-file", str(good_file)]) == 0
 
 
-def test_worker_js_parity_and_version_0_5_0():
+def test_worker_js_parity_and_version_0_5_1():
     root = Path(__file__).resolve().parent
     worker_src = (root / "worker.js").read_text(encoding="utf-8")
     deno_src = (root / "deno_main.ts").read_text(encoding="utf-8")
 
-    assert 'version: "0.5.0"' in worker_src
-    assert "0.5.0" in deno_src
+    assert 'version: "0.5.1"' in worker_src
+    assert "0.5.1" in deno_src
+    assert "maxAmountRequired" not in worker_src
     assert "0x2433dAA9832b62AA506C3691EE40141b549a2f96" in worker_src
     assert "auditWorkflowText" in worker_src
     assert "auditPythonBuildText" in worker_src
