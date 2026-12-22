@@ -1,9 +1,9 @@
 /**
- * x402 Bounty Shield v0.3.0 — Cloudflare Worker (x402 v2 + Bazaar Discovery)
+ * x402 Bounty Shield v0.4.0 — Cloudflare Worker & Deno Deploy (x402 v2 + Bazaar Discovery)
  *
- * Monetizes real-time GitHub bounty anti-honeypot, escrow verification, and
- * npm supply-chain install-hook screening via HTTP 402 (x402 v2 protocol) on
- * Base Mainnet USDC (`eip155:8453`).
+ * Monetizes real-time GitHub bounty anti-honeypot, escrow verification,
+ * GitHub Actions workflow screening, and npm/Python build-script supply-chain
+ * auditing via HTTP 402 (x402 v2 protocol) on Base Mainnet USDC (`eip155:8453`).
  *
  * Receiver Wallet (Base Mainnet): 0x2433dAA9832b62AA506C3691EE40141b549a2f96
  * Price: $0.005 USDC per audit request (5000 base units, 6 decimals)
@@ -68,6 +68,28 @@ const SUSPICIOUS_HOOK_PATTERNS = [
 ];
 
 const LIFECYCLE_HOOKS = ["preinstall", "install", "postinstall", "prepare"];
+const SUSPICIOUS_PY_BUILD_PATTERNS = [
+  "os.system(",
+  "os.popen(",
+  "subprocess.run",
+  "subprocess.popen",
+  "subprocess.call",
+  "subprocess.check_output",
+  "subprocess.check_call",
+  "pty.spawn",
+  "urllib.request",
+  "urlopen(",
+  "base64.b64decode",
+  "socket.connect",
+  "eval(",
+  "exec(",
+  "curl ",
+  "wget ",
+  "bash -c",
+  "sh -c",
+  "powershell",
+  "invoke-webrequest",
+];
 const AMOUNT_RE = /(?:\$|USD\s*|USDC\s*)(\d{1,3}(?:,\d{3})+|\d{2,5})|(\d{1,3}(?:,\d{3})+|\d{2,5})\s*(?:USDC|USD)/gi;
 
 function extractAmount(text) {
@@ -92,6 +114,35 @@ function encodeBase64Json(obj) {
   let bin = "";
   for (const b of bytes) bin += String.fromCharCode(b);
   return btoa(bin);
+}
+
+function decodeBase64Utf8(b64) {
+  const bin = atob(String(b64 || "").replace(/\s+/g, ""));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+function auditWorkflowText(workflowText, filename) {
+  if (!workflowText) return [];
+  const lower = workflowText.toLowerCase();
+  const flags = [];
+  if (lower.includes("pull_request_target") && lower.includes("pull_request.head")) {
+    flags.push(`RISKY_WORKFLOW_PRT_HEAD_CHECKOUT:${filename}`);
+  }
+  const hits = SUSPICIOUS_HOOK_PATTERNS.filter((p) => lower.includes(p)).map((p) => p.trim());
+  if (hits.length) {
+    flags.push(`SUSPICIOUS_WORKFLOW_CMD:${filename}:${hits.join("|")}`);
+  }
+  return flags;
+}
+
+function auditPythonBuildText(buildText, filename) {
+  if (!buildText) return [];
+  const lower = buildText.toLowerCase();
+  const hits = SUSPICIOUS_PY_BUILD_PATTERNS.filter((p) => lower.includes(p)).map((p) => p.trim());
+  if (!hits.length) return [];
+  return [`SUSPICIOUS_PY_BUILD:${filename}:${hits.join("|")}`];
 }
 
 function jsonResponse(data, status = 200, extraHeaders = {}) {
@@ -198,7 +249,7 @@ async function verifyAndSettle(paymentHeader, resourceUrl, facilitatorUrl) {
 function githubHeaders(githubToken) {
   const headers = {
     Accept: "application/vnd.github+json",
-    "User-Agent": "x402-bounty-shield/0.3.0",
+    "User-Agent": "x402-bounty-shield/0.4.0",
   };
   if (githubToken) headers.Authorization = `Bearer ${githubToken}`;
   return headers;
@@ -315,9 +366,12 @@ async function auditGitHubIssue(owner, repo, number, githubToken) {
 
 async function auditGitHubRepo(owner, repo, githubToken) {
   const headers = githubHeaders(githubToken);
-  const [rRepo, rPkg] = await Promise.all([
+  const [rRepo, rPkg, rWorkflows, rSetupPy, rPyproject] = await Promise.all([
     fetch(`https://api.github.com/repos/${owner}/${repo}`, { headers }),
     fetch(`https://api.github.com/repos/${owner}/${repo}/contents/package.json`, { headers }),
+    fetch(`https://api.github.com/repos/${owner}/${repo}/contents/.github/workflows`, { headers }),
+    fetch(`https://api.github.com/repos/${owner}/${repo}/contents/setup.py`, { headers }),
+    fetch(`https://api.github.com/repos/${owner}/${repo}/contents/pyproject.toml`, { headers }),
   ]);
   if (!rRepo.ok) {
     return { error: `GitHub repo lookup failed (${rRepo.status})` };
@@ -352,7 +406,7 @@ async function auditGitHubRepo(owner, repo, githubToken) {
     try {
       const pkgMeta = await rPkg.json();
       if (pkgMeta.content) {
-        const pkg = JSON.parse(atob(pkgMeta.content.replace(/\s+/g, "")));
+        const pkg = JSON.parse(decodeBase64Utf8(pkgMeta.content));
         const scripts = (pkg && pkg.scripts) || {};
         for (const hook of LIFECYCLE_HOOKS) {
           const cmd = String(scripts[hook] || "").trim();
@@ -373,9 +427,62 @@ async function auditGitHubRepo(owner, repo, githubToken) {
     }
   }
 
+  if (rWorkflows.ok) {
+    try {
+      const wfEntries = await rWorkflows.json();
+      if (Array.isArray(wfEntries)) {
+        const yamlFiles = wfEntries
+          .filter((e) => e && e.type === "file" && /\.(ya?ml)$/i.test(e.name || ""))
+          .slice(0, 4);
+        const wfBodies = await Promise.all(
+          yamlFiles.map(async (entry) => {
+            const rWf = await fetch(entry.url, { headers });
+            if (!rWf.ok) return null;
+            const meta = await rWf.json();
+            return meta && meta.content ? { name: entry.name, text: decodeBase64Utf8(meta.content) } : null;
+          })
+        );
+        for (const wf of wfBodies) {
+          if (!wf) continue;
+          for (const wfFlag of auditWorkflowText(wf.text, wf.name)) {
+            flags.push(wfFlag);
+            risk += wfFlag.startsWith("RISKY_WORKFLOW_") ? 55 : 40;
+          }
+        }
+      }
+    } catch {
+      flags.push("WORKFLOW_AUDIT_SKIPPED");
+    }
+  }
+
+  for (const [pyName, rPy] of [
+    ["setup.py", rSetupPy],
+    ["pyproject.toml", rPyproject],
+  ]) {
+    if (!rPy.ok) continue;
+    try {
+      const pyMeta = await rPy.json();
+      if (pyMeta && pyMeta.content) {
+        const pyText = decodeBase64Utf8(pyMeta.content);
+        for (const pyFlag of auditPythonBuildText(pyText, pyName)) {
+          flags.push(pyFlag);
+          risk += 75;
+        }
+      }
+    } catch {
+      flags.push(`PYTHON_BUILD_PARSE_SKIPPED:${pyName}`);
+    }
+  }
+
   risk = Math.max(0, Math.min(100, risk));
-  const hasSuspiciousScript = flags.some((f) => f.startsWith("SUSPICIOUS_SCRIPT:"));
-  const verdict = hasSuspiciousScript || risk >= 75 ? "REJECT_RISKY" : risk <= 30 ? "SAFE" : "CAUTION";
+  const hasHighRiskFlag = flags.some(
+    (f) =>
+      f.startsWith("SUSPICIOUS_SCRIPT:") ||
+      f.startsWith("RISKY_WORKFLOW_") ||
+      f.startsWith("SUSPICIOUS_WORKFLOW_CMD:") ||
+      f.startsWith("SUSPICIOUS_PY_BUILD:")
+  );
+  const verdict = hasHighRiskFlag || risk >= 75 ? "REJECT_RISKY" : risk <= 30 ? "SAFE" : "CAUTION";
 
   return {
     repo: `${owner}/${repo}`,
@@ -417,8 +524,8 @@ const BAZAAR_ISSUE_META = {
 };
 
 const BAZAAR_REPO_META = {
-  title: "GitHub Repository Supply-Chain & Lifecycle Script Audit",
-  description: "Returns repo health, star/staleness signals, license status, and npm preinstall/postinstall dropper flags for a GitHub repository ($0.005 Base USDC). Use this when vetting an unfamiliar repository before installing packages or executing build scripts.",
+  title: "GitHub Repository Supply-Chain, Workflow & Lifecycle Script Audit",
+  description: "Returns repo health, star/staleness signals, license status, GitHub Actions pull_request_target checks, Python setup.py/pyproject.toml checks, and npm preinstall/postinstall dropper flags ($0.005 Base USDC). Use this when vetting an unfamiliar repository before installing packages or executing build scripts.",
   input: {
     type: "http",
     method: "GET",
@@ -454,7 +561,7 @@ export default {
       return jsonResponse({
         status: "ok",
         service: "x402-bounty-shield",
-        version: "0.3.0",
+        version: "0.4.0",
         x402Version: 2,
         network: BASE_NETWORK,
         payTo: PAY_TO,
@@ -464,9 +571,9 @@ export default {
     if (url.pathname === "/" || url.pathname === "/.well-known/x402.json") {
       return jsonResponse({
         name: "x402-bounty-shield",
-        version: "0.3.0",
+        version: "0.4.0",
         x402Version: 2,
-        description: "Anti-honeypot, escrow verification, prompt-injection, and supply-chain screening API for AI coding agents.",
+        description: "Anti-honeypot, escrow verification, prompt-injection, GitHub Actions, and npm/Python supply-chain screening API for AI coding agents.",
         network: BASE_NETWORK,
         asset: BASE_USDC,
         payTo: PAY_TO,
