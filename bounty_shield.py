@@ -57,6 +57,29 @@ SUSPICIOUS_HOOK_PATTERNS = (
 
 RISKY_LIFECYCLE_HOOKS = ("preinstall", "install", "postinstall", "prepare")
 
+SUSPICIOUS_PY_BUILD_PATTERNS = (
+    "os.system(",
+    "os.popen(",
+    "subprocess.run",
+    "subprocess.popen",
+    "subprocess.call",
+    "subprocess.check_output",
+    "subprocess.check_call",
+    "pty.spawn",
+    "urllib.request",
+    "urlopen(",
+    "base64.b64decode",
+    "socket.connect",
+    "eval(",
+    "exec(",
+    "curl ",
+    "wget ",
+    "bash -c",
+    "sh -c",
+    "powershell",
+    "invoke-webrequest",
+)
+
 VERIFIED_ESCROW_BOTS = ("algora-pbc[bot]", "opire-bot", "polar-sh[bot]")
 
 AMOUNT_RE = re.compile(
@@ -126,10 +149,22 @@ def audit_workflow_text(workflow_text: str | None, filename: str = "workflow.yml
     return flags
 
 
+def audit_python_build_text(build_text: str | None, filename: str = "setup.py") -> list[str]:
+    """Screen setup.py or pyproject.toml for code-execution or dropper hooks at install time."""
+    if not build_text:
+        return []
+    lower = build_text.lower()
+    hits = [pat.strip() for pat in SUSPICIOUS_PY_BUILD_PATTERNS if pat in lower]
+    if not hits:
+        return []
+    return [f"SUSPICIOUS_PY_BUILD:{filename}:{'|'.join(hits)}"]
+
+
 def evaluate_repo(
     repo: dict,
     package_json: dict | None = None,
     workflow_texts: dict[str, str] | None = None,
+    python_build_texts: dict[str, str] | None = None,
 ) -> dict:
     """Evaluate repository health and supply-chain install/workflow script risk."""
     flags: list[str] = []
@@ -169,9 +204,14 @@ def evaluate_repo(
             flags.append(wf_flag)
             risk += 55 if wf_flag.startswith("RISKY_WORKFLOW_") else 40
 
+    for py_name, py_body in (python_build_texts or {}).items():
+        for py_flag in audit_python_build_text(py_body, py_name):
+            flags.append(py_flag)
+            risk += 75
+
     risk = max(0, min(100, risk))
     has_high_risk_flag = any(
-        f.startswith(("SUSPICIOUS_SCRIPT:", "RISKY_WORKFLOW_", "SUSPICIOUS_WORKFLOW_CMD:"))
+        f.startswith(("SUSPICIOUS_SCRIPT:", "RISKY_WORKFLOW_", "SUSPICIOUS_WORKFLOW_CMD:", "SUSPICIOUS_PY_BUILD:"))
         for f in flags
     )
     if has_high_risk_flag or risk >= 75:
@@ -295,29 +335,33 @@ def evaluate_bounty(issue: dict, repo: dict, comments: list[dict]) -> AuditResul
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run local supply-chain screening on a package.json or GitHub Actions workflow."""
+    """Run local supply-chain screening on package.json, workflows, or Python build files."""
     import argparse
     import json
     from pathlib import Path
 
-    parser = argparse.ArgumentParser(description="x402 Bounty Shield local supply-chain auditor")
+    parser = argparse.ArgumentParser(description="x402 Bounty Shield local supply-chain auditor v0.4.0")
     parser.add_argument("--package-json", help="Path to package.json to audit")
-    parser.add_argument("--workflow", help="Path to GitHub Actions workflow YAML to audit")
+    parser.add_argument("--workflow", action="append", default=[], help="Path to GitHub Actions workflow YAML to audit")
+    parser.add_argument("--python-build", action="append", default=[], help="Path to setup.py or pyproject.toml to audit")
     args = parser.parse_args(argv)
 
-    if not args.package_json and not args.workflow:
-        parser.error("Provide at least one of --package-json or --workflow")
+    if not args.package_json and not args.workflow and not args.python_build:
+        parser.error("Provide at least one of --package-json, --workflow, or --python-build")
 
     flags: list[str] = []
     if args.package_json:
         pkg = json.loads(Path(args.package_json).read_text(encoding="utf-8"))
         flags.extend(audit_package_scripts(pkg))
-    if args.workflow:
-        wf_path = Path(args.workflow)
+    for wf in args.workflow:
+        wf_path = Path(wf)
         flags.extend(audit_workflow_text(wf_path.read_text(encoding="utf-8"), wf_path.name))
+    for pyf in args.python_build:
+        py_path = Path(pyf)
+        flags.extend(audit_python_build_text(py_path.read_text(encoding="utf-8"), py_path.name))
 
     risky = any(
-        f.startswith(("SUSPICIOUS_SCRIPT:", "RISKY_WORKFLOW_", "SUSPICIOUS_WORKFLOW_CMD:"))
+        f.startswith(("SUSPICIOUS_SCRIPT:", "RISKY_WORKFLOW_", "SUSPICIOUS_WORKFLOW_CMD:", "SUSPICIOUS_PY_BUILD:"))
         for f in flags
     )
     print(json.dumps({"verdict": "REJECT_RISKY" if risky else "SAFE", "flags": flags}, indent=2))
