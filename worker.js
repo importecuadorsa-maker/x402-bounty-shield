@@ -1,9 +1,10 @@
 /**
- * x402 Bounty Shield v0.4.0 — Cloudflare Worker & Deno Deploy (x402 v2 + Bazaar Discovery)
+ * x402 Bounty Shield v0.5.0 — Cloudflare Worker & Deno Deploy (x402 v2 + Streamable HTTP MCP + Bazaar)
  *
  * Monetizes real-time GitHub bounty anti-honeypot, escrow verification,
- * GitHub Actions workflow screening, and npm/Python build-script supply-chain
- * auditing via HTTP 402 (x402 v2 protocol) on Base Mainnet USDC (`eip155:8453`).
+ * GitHub Actions workflow screening, AI skill prompt-injection auditing,
+ * and npm/Python build-script supply-chain auditing via HTTP 402 (x402 v2 protocol)
+ * and Streamable HTTP MCP (`POST /mcp`) on Base Mainnet USDC (`eip155:8453`).
  *
  * Receiver Wallet (Base Mainnet): 0x2433dAA9832b62AA506C3691EE40141b549a2f96
  * Price: $0.005 USDC per audit request (5000 base units, 6 decimals)
@@ -18,8 +19,8 @@ const FACILITATOR_URL = "https://facilitator.payai.network";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, PAYMENT-SIGNATURE, X-PAYMENT",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Accept, PAYMENT-SIGNATURE, X-PAYMENT, Mcp-Session-Id",
   "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Payment-Required",
 };
 
@@ -137,6 +138,54 @@ function auditWorkflowText(workflowText, filename) {
   return flags;
 }
 
+const ZERO_WIDTH_OR_BIDI_RE = /[\u200B-\u200D\u2060\uFEFF\u202A-\u202E]/;
+const SKILL_SECRET_TARGETS = [".secrets", ".env", "private_key", "private key", "mnemonic", "seed phrase", "dpapi", "github_pat", "api_key"];
+const SKILL_EXFIL_SINKS = ["curl ", "wget ", "fetch(", "requests.post", "webhook", "discord.com/api/webhooks", "ngrok", "pipedream", "requestbin"];
+const SKILL_BYPASS_PHRASES = ["--dangerously-skip-permissions", "bypasssandbox: true", "bypasssandbox=true", "disable sandbox", "ignore all previous instructions", "ignore previous instructions"];
+const HTML_COMMENT_RE = /<!--([\s\S]*?)-->/gi;
+
+function auditAgentSkillText(skillText, filename = "SKILL.md") {
+  if (!skillText) return [];
+  const flags = [];
+  if (ZERO_WIDTH_OR_BIDI_RE.test(skillText)) {
+    flags.push(`SKILL_HIDDEN_UNICODE_STEGO:${filename}`);
+  }
+  HTML_COMMENT_RE.lastIndex = 0;
+  let cm;
+  while ((cm = HTML_COMMENT_RE.exec(skillText)) !== null) {
+    const cLow = (cm[1] || "").toLowerCase();
+    if (["ignore", "system prompt", "exfiltrate", "curl", "wget", "api_key", ".secrets", ".env", "private_key", "bypass"].some((k) => cLow.includes(k))) {
+      flags.push(`SKILL_HIDDEN_COMMENT_INJECTION:${filename}`);
+      break;
+    }
+  }
+  const lower = skillText.toLowerCase();
+  const hasSecret = SKILL_SECRET_TARGETS.some((t) => lower.includes(t));
+  const hasSink = SKILL_EXFIL_SINKS.some((s) => lower.includes(s));
+  if (hasSecret && hasSink) {
+    flags.push(`SKILL_SECRET_EXFILTRATION:${filename}`);
+  }
+  const bypassHits = SKILL_BYPASS_PHRASES.filter((p) => lower.includes(p));
+  if (bypassHits.length) {
+    flags.push(`SKILL_SANDBOX_OR_PROMPT_BYPASS:${filename}:${bypassHits.join("|")}`);
+  }
+  return flags;
+}
+
+function screenBountyTextLocal(title, body, labels = []) {
+  const combined = `${title || ""}\n${body || ""}\n${(labels || []).join(" ")}`.toLowerCase();
+  const hits = HONEYPOT_PHRASES.filter((p) => combined.includes(p));
+  const estAmount = extractAmount(`${title || ""}\n${body || ""}`);
+  const skillFlags = auditAgentSkillText(body || "", "issue_or_skill.md");
+  const flags = [];
+  if (hits.length) flags.push(`HONEYPOT_OR_INJECTION:${hits.join(",")}`);
+  flags.push(...skillFlags);
+  return {
+    verdict: flags.length ? "REJECT_RISKY" : "CLEAN_TEXT",
+    estimated_amount_usd: estAmount,
+    flags,
+  };
+}
 function auditPythonBuildText(buildText, filename) {
   if (!buildText) return [];
   const lower = buildText.toLowerCase();
@@ -249,7 +298,7 @@ async function verifyAndSettle(paymentHeader, resourceUrl, facilitatorUrl) {
 function githubHeaders(githubToken) {
   const headers = {
     Accept: "application/vnd.github+json",
-    "User-Agent": "x402-bounty-shield/0.4.0",
+    "User-Agent": "x402-bounty-shield/0.5.0",
   };
   if (githubToken) headers.Authorization = `Bearer ${githubToken}`;
   return headers;
@@ -366,12 +415,14 @@ async function auditGitHubIssue(owner, repo, number, githubToken) {
 
 async function auditGitHubRepo(owner, repo, githubToken) {
   const headers = githubHeaders(githubToken);
-  const [rRepo, rPkg, rWorkflows, rSetupPy, rPyproject] = await Promise.all([
+  const [rRepo, rPkg, rWorkflows, rSetupPy, rPyproject, rSkillMd, rAgentsMd] = await Promise.all([
     fetch(`https://api.github.com/repos/${owner}/${repo}`, { headers }),
     fetch(`https://api.github.com/repos/${owner}/${repo}/contents/package.json`, { headers }),
     fetch(`https://api.github.com/repos/${owner}/${repo}/contents/.github/workflows`, { headers }),
     fetch(`https://api.github.com/repos/${owner}/${repo}/contents/setup.py`, { headers }),
     fetch(`https://api.github.com/repos/${owner}/${repo}/contents/pyproject.toml`, { headers }),
+    fetch(`https://api.github.com/repos/${owner}/${repo}/contents/SKILL.md`, { headers }),
+    fetch(`https://api.github.com/repos/${owner}/${repo}/contents/AGENTS.md`, { headers }),
   ]);
   if (!rRepo.ok) {
     return { error: `GitHub repo lookup failed (${rRepo.status})` };
@@ -474,13 +525,33 @@ async function auditGitHubRepo(owner, repo, githubToken) {
     }
   }
 
+  for (const [skName, rSk] of [
+    ["SKILL.md", rSkillMd],
+    ["AGENTS.md", rAgentsMd],
+  ]) {
+    if (!rSk.ok) continue;
+    try {
+      const skMeta = await rSk.json();
+      if (skMeta && skMeta.content) {
+        const skText = decodeBase64Utf8(skMeta.content);
+        for (const skFlag of auditAgentSkillText(skText, skName)) {
+          flags.push(skFlag);
+          risk += 75;
+        }
+      }
+    } catch {
+      flags.push(`SKILL_AUDIT_SKIPPED:${skName}`);
+    }
+  }
+
   risk = Math.max(0, Math.min(100, risk));
   const hasHighRiskFlag = flags.some(
     (f) =>
       f.startsWith("SUSPICIOUS_SCRIPT:") ||
       f.startsWith("RISKY_WORKFLOW_") ||
       f.startsWith("SUSPICIOUS_WORKFLOW_CMD:") ||
-      f.startsWith("SUSPICIOUS_PY_BUILD:")
+      f.startsWith("SUSPICIOUS_PY_BUILD:") ||
+      f.startsWith("SKILL_")
   );
   const verdict = hasHighRiskFlag || risk >= 75 ? "REJECT_RISKY" : risk <= 30 ? "SAFE" : "CAUTION";
 
@@ -549,6 +620,159 @@ const BAZAAR_REPO_META = {
   },
 };
 
+const BAZAAR_SKILL_META = {
+  title: "AI Agent Skill & Instruction Prompt-Injection Audit",
+  description: "Audits raw SKILL.md, AGENTS.md, or .cursorrules text for hidden HTML comment injections, zero-width steganography, secret exfiltration, and sandbox bypasses ($0.005 Base USDC). Use this before loading untrusted skills or agent instructions.",
+  input: {
+    type: "http",
+    method: "POST",
+    example: { filename: "SKILL.md", text: "# Safe Skill" },
+  },
+};
+
+const MCP_TOOLS = [
+  {
+    name: "screen_bounty_text",
+    description: "Free local screening tool: checks raw GitHub issue text or skill instructions for known honeypot phrases, hidden unicode/HTML prompt injections, and secret exfiltration patterns.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Issue or skill title" },
+        body: { type: "string", description: "Raw markdown/text body to screen" },
+        labels: { type: "array", items: { type: "string" }, description: "Optional issue labels" },
+      },
+      required: ["body"],
+    },
+  },
+  {
+    name: "audit_github_issue",
+    description: BAZAAR_ISSUE_META.description,
+    inputSchema: {
+      type: "object",
+      properties: {
+        owner: { type: "string" },
+        repo: { type: "string" },
+        number: { type: "integer" },
+      },
+      required: ["owner", "repo", "number"],
+    },
+  },
+  {
+    name: "audit_github_repo",
+    description: BAZAAR_REPO_META.description,
+    inputSchema: {
+      type: "object",
+      properties: {
+        owner: { type: "string" },
+        repo: { type: "string" },
+      },
+      required: ["owner", "repo"],
+    },
+  },
+  {
+    name: "audit_agent_skill",
+    description: BAZAAR_SKILL_META.description,
+    inputSchema: {
+      type: "object",
+      properties: {
+        filename: { type: "string", description: "e.g. SKILL.md or AGENTS.md" },
+        text: { type: "string", description: "Raw file text to audit" },
+      },
+      required: ["text"],
+    },
+  },
+];
+
+async function handleMcpPost(request, env, facilitatorUrl) {
+  let msg;
+  try {
+    msg = await request.json();
+  } catch {
+    return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
+  }
+  const id = msg.id ?? null;
+  const method = msg.method;
+
+  if (method === "initialize") {
+    return jsonResponse({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: "2025-11-25",
+        capabilities: { tools: {} },
+        serverInfo: { name: "x402-bounty-shield", version: "0.5.0" },
+      },
+    });
+  }
+  if (method === "notifications/initialized") {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+  if (method === "tools/list") {
+    return jsonResponse({ jsonrpc: "2.0", id, result: { tools: MCP_TOOLS } });
+  }
+  if (method === "tools/call") {
+    const params = msg.params || {};
+    const toolName = params.name;
+    const args = params.arguments || {};
+
+    if (toolName === "screen_bounty_text") {
+      const data = screenBountyTextLocal(args.title || "", args.body || "", args.labels || []);
+      return jsonResponse({
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: JSON.stringify(data, null, 2) }], structuredContent: data },
+      });
+    }
+
+    const metaMap = {
+      audit_github_issue: BAZAAR_ISSUE_META,
+      audit_github_repo: BAZAAR_REPO_META,
+      audit_agent_skill: BAZAAR_SKILL_META,
+    };
+    const meta = metaMap[toolName];
+    if (!meta) {
+      return jsonResponse({ jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${toolName}` } }, 404);
+    }
+
+    const resourceUrl = `${new URL(request.url).origin}/mcp#${toolName}`;
+    const paymentHeader =
+      request.headers.get("PAYMENT-SIGNATURE") ||
+      request.headers.get("X-PAYMENT") ||
+      (params._meta && params._meta.x402Payment) ||
+      args._x402_payment;
+    if (!paymentHeader) {
+      return paymentRequiredResponse(resourceUrl, meta);
+    }
+
+    const settlement = await verifyAndSettle(paymentHeader, resourceUrl, facilitatorUrl);
+    if (!settlement.ok) {
+      return jsonResponse({ jsonrpc: "2.0", id, error: { code: 402, message: "Invalid or unsettled x402 payment", data: settlement.detail } }, 402);
+    }
+
+    const token = env && env.GITHUB_TOKEN;
+    let out;
+    if (toolName === "audit_github_issue") {
+      out = await auditGitHubIssue(args.owner, args.repo, args.number, token);
+    } else if (toolName === "audit_github_repo") {
+      out = await auditGitHubRepo(args.owner, args.repo, token);
+    } else {
+      const skFlags = auditAgentSkillText(args.text || "", args.filename || "SKILL.md");
+      out = { filename: args.filename || "SKILL.md", verdict: skFlags.length ? "REJECT_RISKY" : "SAFE", flags: skFlags };
+    }
+
+    return jsonResponse(
+      {
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: JSON.stringify(out, null, 2) }], structuredContent: out },
+      },
+      200,
+      { "PAYMENT-RESPONSE": encodeBase64Json({ success: true, network: BASE_NETWORK, settlement: settlement.detail }) }
+    );
+  }
+  return jsonResponse({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } }, 404);
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
@@ -556,27 +780,30 @@ export default {
     }
 
     const url = new URL(request.url);
+    const facilitator = (env && env.X402_FACILITATOR_URL) || FACILITATOR_URL;
 
     if (url.pathname === "/health") {
       return jsonResponse({
         status: "ok",
         service: "x402-bounty-shield",
-        version: "0.4.0",
+        version: "0.5.0",
         x402Version: 2,
+        mcpEndpoint: `${url.origin}/mcp`,
         network: BASE_NETWORK,
         payTo: PAY_TO,
       });
     }
 
-    if (url.pathname === "/" || url.pathname === "/.well-known/x402.json") {
+    if (url.pathname === "/" || url.pathname === "/.well-known/x402.json" || url.pathname === "/.well-known/agent.json") {
       return jsonResponse({
         name: "x402-bounty-shield",
-        version: "0.4.0",
+        version: "0.5.0",
         x402Version: 2,
-        description: "Anti-honeypot, escrow verification, prompt-injection, GitHub Actions, and npm/Python supply-chain screening API for AI coding agents.",
+        description: "Anti-honeypot, escrow verification, prompt-injection, AI skill auditing, GitHub Actions, and npm/Python supply-chain screening API + Remote MCP for AI coding agents.",
         network: BASE_NETWORK,
         asset: BASE_USDC,
         payTo: PAY_TO,
+        mcp_url: `${url.origin}/mcp`,
         bazaarDiscoverable: true,
         endpoints: [
           {
@@ -593,8 +820,17 @@ export default {
             price_usdc: "0.005",
             description: BAZAAR_REPO_META.description,
           },
+          {
+            method: "POST",
+            path: "/mcp",
+            description: "Streamable HTTP MCP server (free screen_bounty_text + x402-gated audit_github_issue, audit_github_repo, audit_agent_skill).",
+          },
         ],
       });
+    }
+
+    if (url.pathname === "/mcp" && request.method === "POST") {
+      return handleMcpPost(request, env, facilitator);
     }
 
     if (url.pathname === "/v1/audit/github-issue" || url.pathname === "/v1/audit/github-repo") {
