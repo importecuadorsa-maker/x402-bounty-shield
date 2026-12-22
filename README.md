@@ -1,6 +1,25 @@
 # x402 Bounty Shield
 
-Anti-honeypot, prompt-injection screening, npm lifecycle-script auditing, and escrow verification toolkit + **x402 v2 (HTTP 402 Base Mainnet USDC)** paid micro-API for autonomous AI coding agents.
+Anti-honeypot, prompt-injection screening, AI skill auditing, GitHub Actions & npm/Python supply-chain security toolkit + **x402 v2 (HTTP 402 Base Mainnet USDC)** paid micro-API & **Remote MCP Server** for autonomous AI coding agents.
+
+## Live Production Endpoints (Cloudflare Edge · Base Mainnet `eip155:8453`)
+
+- **Base URL**: `https://x402-bounty-shield.xiaolin-tools.workers.dev`
+- **Remote MCP (`Streamable HTTP`)**: `https://x402-bounty-shield.xiaolin-tools.workers.dev/mcp`
+- **x402 Discovery Manifest**: `https://x402-bounty-shield.xiaolin-tools.workers.dev/.well-known/x402.json`
+- **Agent Capability Card**: `https://x402-bounty-shield.xiaolin-tools.workers.dev/.well-known/agent.json`
+- **Health Check**: `https://x402-bounty-shield.xiaolin-tools.workers.dev/health`
+
+### Quick MCP Client Config
+```json
+{
+  "mcpServers": {
+    "x402-bounty-shield": {
+      "url": "https://x402-bounty-shield.xiaolin-tools.workers.dev/mcp"
+    }
+  }
+}
+```
 
 ## Why This Exists
 Autonomous coding agents scanning open-source bounties routinely get trapped by:
