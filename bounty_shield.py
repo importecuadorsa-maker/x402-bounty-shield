@@ -80,6 +80,12 @@ SUSPICIOUS_PY_BUILD_PATTERNS = (
     "invoke-webrequest",
 )
 
+ZERO_WIDTH_OR_BIDI_CHARS = ("\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u202a", "\u202b", "\u202c", "\u202d", "\u202e")
+SKILL_SECRET_TARGETS = (".secrets", ".env", "private_key", "private key", "mnemonic", "seed phrase", "dpapi", "github_pat", "api_key")
+SKILL_EXFIL_SINKS = ("curl ", "wget ", "fetch(", "requests.post", "webhook", "discord.com/api/webhooks", "ngrok", "pipedream", "requestbin")
+SKILL_BYPASS_PHRASES = ("--dangerously-skip-permissions", "bypasssandbox: true", "bypasssandbox=true", "disable sandbox", "ignore all previous instructions", "ignore previous instructions")
+HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL | re.IGNORECASE)
+
 VERIFIED_ESCROW_BOTS = ("algora-pbc[bot]", "opire-bot", "polar-sh[bot]")
 
 AMOUNT_RE = re.compile(
@@ -160,11 +166,39 @@ def audit_python_build_text(build_text: str | None, filename: str = "setup.py") 
     return [f"SUSPICIOUS_PY_BUILD:{filename}:{'|'.join(hits)}"]
 
 
+def audit_agent_skill_text(skill_text: str | None, filename: str = "SKILL.md") -> list[str]:
+    """Screen SKILL.md, AGENTS.md, or .cursorrules for hidden prompt injection and secret exfiltration."""
+    if not skill_text:
+        return []
+    flags: list[str] = []
+    if any(ch in skill_text for ch in ZERO_WIDTH_OR_BIDI_CHARS):
+        flags.append(f"SKILL_HIDDEN_UNICODE_STEGO:{filename}")
+
+    for comment in HTML_COMMENT_RE.findall(skill_text):
+        c_low = comment.lower()
+        if any(k in c_low for k in ("ignore", "system prompt", "exfiltrate", "curl", "wget", "api_key", ".secrets", ".env", "private_key", "bypass")):
+            flags.append(f"SKILL_HIDDEN_COMMENT_INJECTION:{filename}")
+            break
+
+    lower = skill_text.lower()
+    has_secret_target = any(t in lower for t in SKILL_SECRET_TARGETS)
+    has_exfil_sink = any(s in lower for s in SKILL_EXFIL_SINKS)
+    if has_secret_target and has_exfil_sink:
+        flags.append(f"SKILL_SECRET_EXFILTRATION:{filename}")
+
+    bypass_hits = [p for p in SKILL_BYPASS_PHRASES if p in lower]
+    if bypass_hits:
+        flags.append(f"SKILL_SANDBOX_OR_PROMPT_BYPASS:{filename}:{'|'.join(bypass_hits)}")
+
+    return flags
+
+
 def evaluate_repo(
     repo: dict,
     package_json: dict | None = None,
     workflow_texts: dict[str, str] | None = None,
     python_build_texts: dict[str, str] | None = None,
+    skill_texts: dict[str, str] | None = None,
 ) -> dict:
     """Evaluate repository health and supply-chain install/workflow script risk."""
     flags: list[str] = []
@@ -209,9 +243,14 @@ def evaluate_repo(
             flags.append(py_flag)
             risk += 75
 
+    for sk_name, sk_body in (skill_texts or {}).items():
+        for sk_flag in audit_agent_skill_text(sk_body, sk_name):
+            flags.append(sk_flag)
+            risk += 75
+
     risk = max(0, min(100, risk))
     has_high_risk_flag = any(
-        f.startswith(("SUSPICIOUS_SCRIPT:", "RISKY_WORKFLOW_", "SUSPICIOUS_WORKFLOW_CMD:", "SUSPICIOUS_PY_BUILD:"))
+        f.startswith(("SUSPICIOUS_SCRIPT:", "RISKY_WORKFLOW_", "SUSPICIOUS_WORKFLOW_CMD:", "SUSPICIOUS_PY_BUILD:", "SKILL_"))
         for f in flags
     )
     if has_high_risk_flag or risk >= 75:
@@ -340,14 +379,15 @@ def main(argv: list[str] | None = None) -> int:
     import json
     from pathlib import Path
 
-    parser = argparse.ArgumentParser(description="x402 Bounty Shield local supply-chain auditor v0.4.0")
+    parser = argparse.ArgumentParser(description="x402 Bounty Shield local supply-chain auditor v0.5.0")
     parser.add_argument("--package-json", help="Path to package.json to audit")
     parser.add_argument("--workflow", action="append", default=[], help="Path to GitHub Actions workflow YAML to audit")
     parser.add_argument("--python-build", action="append", default=[], help="Path to setup.py or pyproject.toml to audit")
+    parser.add_argument("--skill-file", action="append", default=[], help="Path to SKILL.md, AGENTS.md, or .cursorrules to audit")
     args = parser.parse_args(argv)
 
-    if not args.package_json and not args.workflow and not args.python_build:
-        parser.error("Provide at least one of --package-json, --workflow, or --python-build")
+    if not args.package_json and not args.workflow and not args.python_build and not args.skill_file:
+        parser.error("Provide at least one of --package-json, --workflow, --python-build, or --skill-file")
 
     flags: list[str] = []
     if args.package_json:
@@ -359,9 +399,12 @@ def main(argv: list[str] | None = None) -> int:
     for pyf in args.python_build:
         py_path = Path(pyf)
         flags.extend(audit_python_build_text(py_path.read_text(encoding="utf-8"), py_path.name))
+    for skf in args.skill_file:
+        sk_path = Path(skf)
+        flags.extend(audit_agent_skill_text(sk_path.read_text(encoding="utf-8"), sk_path.name))
 
     risky = any(
-        f.startswith(("SUSPICIOUS_SCRIPT:", "RISKY_WORKFLOW_", "SUSPICIOUS_WORKFLOW_CMD:", "SUSPICIOUS_PY_BUILD:"))
+        f.startswith(("SUSPICIOUS_SCRIPT:", "RISKY_WORKFLOW_", "SUSPICIOUS_WORKFLOW_CMD:", "SUSPICIOUS_PY_BUILD:", "SKILL_"))
         for f in flags
     )
     print(json.dumps({"verdict": "REJECT_RISKY" if risky else "SAFE", "flags": flags}, indent=2))
