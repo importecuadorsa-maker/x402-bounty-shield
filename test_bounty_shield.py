@@ -262,3 +262,32 @@ def test_worker_js_parity_and_version_0_5_2():
     assert "pyproject.toml" in worker_src
     assert "SKILL.md" in worker_src
     assert worker_src.count("{") == worker_src.count("}")
+
+
+def test_registry_manifests_and_interop_markers():
+    import json
+
+    root = Path(__file__).resolve().parent
+    server_doc = json.loads((root / "server.json").read_text(encoding="utf-8"))
+    glama_doc = json.loads((root / "glama.json").read_text(encoding="utf-8"))
+    worker_src = (root / "worker.js").read_text(encoding="utf-8")
+
+    assert server_doc["$schema"] == "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json"
+    assert len(server_doc["description"]) <= 100
+    assert server_doc["websiteUrl"] == "https://x402-bounty-shield.xiaolin-tools.workers.dev"
+    assert server_doc["version"] == "0.5.2"
+    assert glama_doc["$schema"] == "https://glama.ai/mcp/schemas/server.json"
+    assert "importecuadorsa-maker" in glama_doc["maintainers"]
+
+    for marker in (
+        "/.well-known/x402",
+        "/openapi.json",
+        "/.well-known/mcp/server-card.json",
+        "/mcp/server-card",
+        "/.well-known/agent-card.json",
+        "Mcp-Protocol-Version",
+        "x402/payment",
+        "x402/payment-response",
+        "x402/mcp-v2",
+    ):
+        assert marker in worker_src
