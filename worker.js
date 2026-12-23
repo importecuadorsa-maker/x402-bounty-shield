@@ -10,18 +10,21 @@
  * Price: $0.005 USDC per audit request (5000 base units, 6 decimals)
  */
 
-const PAY_TO = "0x2433dAA9832b62AA506C3691EE40141b549a2f96";
-const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
-const BASE_NETWORK = "eip155:8453";
+export const PAY_TO = "0x2433dAA9832b62AA506C3691EE40141b549a2f96";
+export const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+export const BASE_NETWORK = "eip155:8453";
 const PRICE_ATOMIC = "5000"; // $0.005 USDC
+const PRICE_USD = "0.005";
+export const VERSION = "0.5.2";
+const SERVER_DESCRIPTION = "GitHub bounty anti-honeypot, escrow, workflow, skill & supply-chain auditor (Remote MCP + x402).";
 // Base Mainnet facilitator (do NOT use x402.org/facilitator on mainnet; that is Base Sepolia testnet only)
 const FACILITATOR_URL = "https://facilitator.payai.network";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Accept, PAYMENT-SIGNATURE, X-PAYMENT, Mcp-Session-Id",
-  "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Payment-Required",
+  "Access-Control-Allow-Headers": "Content-Type, Accept, PAYMENT-SIGNATURE, X-PAYMENT, Mcp-Session-Id, Mcp-Protocol-Version",
+  "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-Payment-Required, Mcp-Session-Id",
 };
 
 const HONEYPOT_PHRASES = [
@@ -292,7 +295,28 @@ function paymentRequiredResponse(resourceUrl, bazaarMeta) {
   });
 }
 
-async function verifyAndSettle(paymentHeader, resourceUrl, facilitatorUrl, bazaarMeta = null) {
+function mcpPaymentRequiredResponse(id, resourceUrl, bazaarMeta, params = {}) {
+  const payload = buildPaymentEnvelope(resourceUrl, bazaarMeta);
+  const useMcpV2 = Boolean(params && params._meta && params._meta["x402/mcp-v2"] === true);
+  return jsonResponse(
+    {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        isError: true,
+        content: [{ type: "text", text: JSON.stringify(payload) }],
+        structuredContent: payload,
+      },
+    },
+    useMcpV2 ? 200 : 402,
+    {
+      "PAYMENT-REQUIRED": encodeBase64Json(payload),
+      "X-Payment-Required": "x402",
+    }
+  );
+}
+
+async function verifyAndSettle(paymentInput, resourceUrl, facilitatorUrl, bazaarMeta = null, fetchFn = fetch) {
   const paymentRequirements = {
     scheme: "exact",
     network: BASE_NETWORK,
@@ -303,11 +327,22 @@ async function verifyAndSettle(paymentHeader, resourceUrl, facilitatorUrl, bazaa
     extra: { name: "USD Coin", version: "2" },
   };
 
-  let decodedPayload = paymentHeader;
-  try {
-    decodedPayload = JSON.parse(atob(paymentHeader));
-  } catch {
-    // Keep raw string when client supplies a pre-formatted header token
+  let decodedPayload;
+  if (typeof paymentInput === "object" && paymentInput !== null && !Array.isArray(paymentInput)) {
+    decodedPayload = paymentInput;
+  } else if (typeof paymentInput === "string") {
+    decodedPayload = paymentInput;
+    try {
+      decodedPayload = JSON.parse(decodeBase64Utf8(paymentInput));
+    } catch {
+      try {
+        decodedPayload = JSON.parse(paymentInput);
+      } catch {
+        // Keep raw string when client supplies a pre-formatted header token
+      }
+    }
+  } else {
+    return { ok: false, detail: "Unsupported x402 payment payload" };
   }
 
   const reqObj = {
@@ -320,7 +355,7 @@ async function verifyAndSettle(paymentHeader, resourceUrl, facilitatorUrl, bazaa
   }
   const body = JSON.stringify(reqObj);
 
-  const verifyRes = await fetch(`${facilitatorUrl}/verify`, {
+  const verifyRes = await fetchFn(`${facilitatorUrl}/verify`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body,
@@ -333,7 +368,7 @@ async function verifyAndSettle(paymentHeader, resourceUrl, facilitatorUrl, bazaa
     return { ok: false, detail: verifyData };
   }
 
-  const settleRes = await fetch(`${facilitatorUrl}/settle`, {
+  const settleRes = await fetchFn(`${facilitatorUrl}/settle`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body,
@@ -349,18 +384,18 @@ async function verifyAndSettle(paymentHeader, resourceUrl, facilitatorUrl, bazaa
 function githubHeaders(githubToken) {
   const headers = {
     Accept: "application/vnd.github+json",
-    "User-Agent": "x402-bounty-shield/0.5.0",
+    "User-Agent": "x402-bounty-shield/0.5.2",
   };
   if (githubToken) headers.Authorization = `Bearer ${githubToken}`;
   return headers;
 }
 
-async function auditGitHubIssue(owner, repo, number, githubToken) {
+async function auditGitHubIssue(owner, repo, number, githubToken, fetchFn = fetch) {
   const headers = githubHeaders(githubToken);
   const [rRepo, rIssue, rComments] = await Promise.all([
-    fetch(`https://api.github.com/repos/${owner}/${repo}`, { headers }),
-    fetch(`https://api.github.com/repos/${owner}/${repo}/issues/${number}`, { headers }),
-    fetch(`https://api.github.com/repos/${owner}/${repo}/issues/${number}/comments?per_page=15`, { headers }),
+    fetchFn(`https://api.github.com/repos/${owner}/${repo}`, { headers }),
+    fetchFn(`https://api.github.com/repos/${owner}/${repo}/issues/${number}`, { headers }),
+    fetchFn(`https://api.github.com/repos/${owner}/${repo}/issues/${number}/comments?per_page=15`, { headers }),
   ]);
 
   if (!rIssue.ok) {
@@ -464,16 +499,16 @@ async function auditGitHubIssue(owner, repo, number, githubToken) {
   };
 }
 
-async function auditGitHubRepo(owner, repo, githubToken) {
+async function auditGitHubRepo(owner, repo, githubToken, fetchFn = fetch) {
   const headers = githubHeaders(githubToken);
   const [rRepo, rPkg, rWorkflows, rSetupPy, rPyproject, rSkillMd, rAgentsMd] = await Promise.all([
-    fetch(`https://api.github.com/repos/${owner}/${repo}`, { headers }),
-    fetch(`https://api.github.com/repos/${owner}/${repo}/contents/package.json`, { headers }),
-    fetch(`https://api.github.com/repos/${owner}/${repo}/contents/.github/workflows`, { headers }),
-    fetch(`https://api.github.com/repos/${owner}/${repo}/contents/setup.py`, { headers }),
-    fetch(`https://api.github.com/repos/${owner}/${repo}/contents/pyproject.toml`, { headers }),
-    fetch(`https://api.github.com/repos/${owner}/${repo}/contents/SKILL.md`, { headers }),
-    fetch(`https://api.github.com/repos/${owner}/${repo}/contents/AGENTS.md`, { headers }),
+    fetchFn(`https://api.github.com/repos/${owner}/${repo}`, { headers }),
+    fetchFn(`https://api.github.com/repos/${owner}/${repo}/contents/package.json`, { headers }),
+    fetchFn(`https://api.github.com/repos/${owner}/${repo}/contents/.github/workflows`, { headers }),
+    fetchFn(`https://api.github.com/repos/${owner}/${repo}/contents/setup.py`, { headers }),
+    fetchFn(`https://api.github.com/repos/${owner}/${repo}/contents/pyproject.toml`, { headers }),
+    fetchFn(`https://api.github.com/repos/${owner}/${repo}/contents/SKILL.md`, { headers }),
+    fetchFn(`https://api.github.com/repos/${owner}/${repo}/contents/AGENTS.md`, { headers }),
   ]);
   if (!rRepo.ok) {
     return { error: `GitHub repo lookup failed (${rRepo.status})` };
@@ -538,7 +573,7 @@ async function auditGitHubRepo(owner, repo, githubToken) {
           .slice(0, 4);
         const wfBodies = await Promise.all(
           yamlFiles.map(async (entry) => {
-            const rWf = await fetch(entry.url, { headers });
+            const rWf = await fetchFn(entry.url, { headers });
             if (!rWf.ok) return null;
             const meta = await rWf.json();
             return meta && meta.content ? { name: entry.name, text: decodeBase64Utf8(meta.content) } : null;
@@ -619,6 +654,7 @@ async function auditGitHubRepo(owner, repo, githubToken) {
 }
 
 const BAZAAR_ISSUE_META = {
+  priceUsd: PRICE_USD,
   title: "GitHub Bounty Issue Security & Escrow Audit",
   description: "Returns a risk score, verdict, escrow-bot verification, and honeypot/injection flags for a GitHub bounty issue ($0.005 Base USDC). Use this when evaluating an open GitHub bounty before cloning a repo or investing coding tokens.",
   input: {
@@ -644,6 +680,7 @@ const BAZAAR_ISSUE_META = {
 };
 
 const BAZAAR_REPO_META = {
+  priceUsd: PRICE_USD,
   title: "GitHub Repository Supply-Chain, Workflow & Lifecycle Script Audit",
   description: "Returns repo health, star/staleness signals, license status, GitHub Actions pull_request_target checks, Python setup.py/pyproject.toml checks, and npm preinstall/postinstall dropper flags ($0.005 Base USDC). Use this when vetting an unfamiliar repository before installing packages or executing build scripts.",
   input: {
@@ -668,6 +705,7 @@ const BAZAAR_REPO_META = {
 };
 
 const BAZAAR_SKILL_META = {
+  priceUsd: PRICE_USD,
   title: "AI Agent Skill & Instruction Prompt-Injection Audit",
   description: "Audits raw SKILL.md, AGENTS.md, or .cursorrules text for hidden HTML comment injections, zero-width steganography, secret exfiltration, and sandbox bypasses ($0.005 Base USDC). Use this before loading untrusted skills or agent instructions.",
   input: {
@@ -686,6 +724,7 @@ const MCP_TOOLS = [
   {
     name: "screen_bounty_text",
     description: "Free local screening tool: checks raw GitHub issue text or skill instructions for known honeypot phrases, hidden unicode/HTML prompt injections, and secret exfiltration patterns.",
+    annotations: { readOnlyHint: true, openWorldHint: false },
     inputSchema: {
       type: "object",
       properties: {
@@ -699,6 +738,7 @@ const MCP_TOOLS = [
   {
     name: "audit_github_issue",
     description: BAZAAR_ISSUE_META.description,
+    annotations: { readOnlyHint: true, openWorldHint: true },
     inputSchema: {
       type: "object",
       properties: {
@@ -712,6 +752,7 @@ const MCP_TOOLS = [
   {
     name: "audit_github_repo",
     description: BAZAAR_REPO_META.description,
+    annotations: { readOnlyHint: true, openWorldHint: true },
     inputSchema: {
       type: "object",
       properties: {
@@ -724,6 +765,7 @@ const MCP_TOOLS = [
   {
     name: "audit_agent_skill",
     description: BAZAAR_SKILL_META.description,
+    annotations: { readOnlyHint: true, openWorldHint: false },
     inputSchema: {
       type: "object",
       properties: {
@@ -735,7 +777,117 @@ const MCP_TOOLS = [
   },
 ];
 
-async function handleMcpPost(request, env, facilitatorUrl) {
+function buildOpenApiSpec(origin) {
+  const makePaidGetOp = (operationId, meta) => ({
+    get: {
+      operationId,
+      summary: meta.title,
+      description: meta.description,
+      "x-payment-info": {
+        protocols: ["x402"],
+        price: { mode: "fixed", currency: "USD", amount: meta.priceUsd || PRICE_USD },
+      },
+      parameters: Object.entries(meta.paramDocs || {}).map(([name, doc]) => ({
+        name,
+        in: "query",
+        required: (meta.requiredParams || []).includes(name),
+        description: doc.description || name,
+        schema: { type: doc.type || "string" },
+        ...(meta.input && meta.input.queryParams && meta.input.queryParams[name] !== undefined
+          ? { example: String(meta.input.queryParams[name]) }
+          : {}),
+      })),
+      responses: {
+        "200": {
+          description: "Paid audit result (includes PAYMENT-RESPONSE header)",
+          headers: {
+            "PAYMENT-RESPONSE": { description: "Base64-encoded x402 v2 settlement receipt", schema: { type: "string" } },
+          },
+          content: { "application/json": { schema: { type: "object" }, example: meta.outputExample } },
+        },
+        "402": {
+          description: "Payment Required (x402 v2 Base Mainnet USDC; includes PAYMENT-REQUIRED header)",
+          headers: {
+            "PAYMENT-REQUIRED": { description: "Base64-encoded x402 v2 payment requirements", schema: { type: "string" } },
+          },
+          content: { "application/json": { schema: { type: "object" } } },
+        },
+      },
+    },
+  });
+
+  return {
+    openapi: "3.1.0",
+    info: {
+      title: "x402 Bounty Shield",
+      version: "0.5.2",
+      description: SERVER_DESCRIPTION,
+    },
+    servers: [{ url: origin }],
+    paths: {
+      "/health": {
+        get: {
+          operationId: "getHealth",
+          summary: "Service health and x402 payment configuration",
+          responses: {
+            "200": {
+              description: "Service health status",
+              content: { "application/json": { schema: { type: "object" } } },
+            },
+          },
+        },
+      },
+      "/v1/audit/github-issue": makePaidGetOp("auditGitHubIssue", BAZAAR_ISSUE_META),
+      "/v1/audit/github-repo": makePaidGetOp("auditGitHubRepo", BAZAAR_REPO_META),
+    },
+  };
+}
+
+function buildServerCard(origin) {
+  return {
+    $schema: "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
+    name: "io.github.importecuadorsa-maker/x402-bounty-shield",
+    title: "x402 Bounty Shield",
+    version: "0.5.2",
+    description: SERVER_DESCRIPTION,
+    websiteUrl: origin,
+    remotes: [{ type: "streamable-http", url: `${origin}/mcp` }],
+  };
+}
+
+function buildAgentCard(origin) {
+  return {
+    name: "x402 Bounty Shield",
+    description: SERVER_DESCRIPTION,
+    url: origin,
+    version: "0.5.2",
+    capabilities: { streaming: false, pushNotifications: false },
+    defaultInputModes: ["application/json"],
+    defaultOutputModes: ["application/json"],
+    skills: [
+      {
+        id: "audit-github-issue",
+        name: "GitHub Bounty Issue Audit",
+        description: BAZAAR_ISSUE_META.description,
+        tags: ["github", "bounty", "security", "escrow", "x402"],
+      },
+      {
+        id: "audit-github-repo",
+        name: "GitHub Repo Supply-Chain & Workflow Audit",
+        description: BAZAAR_REPO_META.description,
+        tags: ["github", "supply-chain", "workflows", "npm", "python", "x402"],
+      },
+      {
+        id: "audit-agent-skill",
+        name: "AI Skill Prompt-Injection Audit",
+        description: BAZAAR_SKILL_META.description,
+        tags: ["mcp", "skills", "prompt-injection", "security", "x402"],
+      },
+    ],
+  };
+}
+
+async function handleMcpPost(request, env, facilitatorUrl, fetchFn = fetch) {
   let msg;
   try {
     msg = await request.json();
@@ -787,16 +939,17 @@ async function handleMcpPost(request, env, facilitatorUrl) {
     }
 
     const resourceUrl = `${new URL(request.url).origin}/mcp#${toolName}`;
-    const paymentHeader =
+    const paymentInput =
+      (params._meta && params._meta["x402/payment"]) ||
       request.headers.get("PAYMENT-SIGNATURE") ||
       request.headers.get("X-PAYMENT") ||
       (params._meta && params._meta.x402Payment) ||
       args._x402_payment;
-    if (!paymentHeader) {
-      return paymentRequiredResponse(resourceUrl, meta);
+    if (!paymentInput) {
+      return mcpPaymentRequiredResponse(id, resourceUrl, meta, params);
     }
 
-    const settlement = await verifyAndSettle(paymentHeader, resourceUrl, facilitatorUrl, meta);
+    const settlement = await verifyAndSettle(paymentInput, resourceUrl, facilitatorUrl, meta, fetchFn);
     if (!settlement.ok) {
       return jsonResponse({ jsonrpc: "2.0", id, error: { code: 402, message: "Invalid or unsettled x402 payment", data: settlement.detail } }, 402);
     }
@@ -804,147 +957,189 @@ async function handleMcpPost(request, env, facilitatorUrl) {
     const token = env && env.GITHUB_TOKEN;
     let out;
     if (toolName === "audit_github_issue") {
-      out = await auditGitHubIssue(args.owner, args.repo, args.number, token);
+      out = await auditGitHubIssue(args.owner, args.repo, args.number, token, fetchFn);
     } else if (toolName === "audit_github_repo") {
-      out = await auditGitHubRepo(args.owner, args.repo, token);
+      out = await auditGitHubRepo(args.owner, args.repo, token, fetchFn);
     } else {
       const skFlags = auditAgentSkillText(args.text || "", args.filename || "SKILL.md");
       out = { filename: args.filename || "SKILL.md", verdict: skFlags.length ? "REJECT_RISKY" : "SAFE", flags: skFlags };
     }
 
+    const paymentResponseMeta = { success: true, network: BASE_NETWORK, settlement: settlement.detail };
     return jsonResponse(
       {
         jsonrpc: "2.0",
         id,
-        result: { content: [{ type: "text", text: JSON.stringify(out, null, 2) }], structuredContent: out },
+        result: {
+          content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
+          structuredContent: out,
+          _meta: { "x402/payment-response": paymentResponseMeta },
+        },
       },
       200,
-      { "PAYMENT-RESPONSE": encodeBase64Json({ success: true, network: BASE_NETWORK, settlement: settlement.detail }) }
+      { "PAYMENT-RESPONSE": encodeBase64Json(paymentResponseMeta) }
     );
   }
   return jsonResponse({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } }, 404);
 }
 
+export async function handleRequest(request, env = {}, fetchFn = fetch) {
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+
+  const url = new URL(request.url);
+  const facilitator = (env && env.X402_FACILITATOR_URL) || FACILITATOR_URL;
+
+  if (url.pathname === "/health") {
+    return jsonResponse({
+      status: "ok",
+      service: "x402-bounty-shield",
+      version: "0.5.2",
+      x402Version: 2,
+      mcpEndpoint: `${url.origin}/mcp`,
+      network: BASE_NETWORK,
+      payTo: PAY_TO,
+    });
+  }
+
+  if (url.pathname === "/llms.txt") {
+    const llms = [
+      "# x402 Bounty Shield",
+      "",
+      "> Anti-honeypot, prompt-injection, AI skill, GitHub Actions, and npm/Python supply-chain security toolkit (Paid Remote MCP + x402 v2 Base Mainnet USDC).",
+      "",
+      `- Remote MCP (Streamable HTTP): ${url.origin}/mcp`,
+      `- Paid GitHub Issue Audit ($0.005 USDC): ${url.origin}/v1/audit/github-issue?owner=SigNoz&repo=signoz&number=99`,
+      `- Paid GitHub Repo Supply-Chain Audit ($0.005 USDC): ${url.origin}/v1/audit/github-repo?owner=importecuadorsa-maker&repo=x402-bounty-shield`,
+      `- Discovery Manifest: ${url.origin}/.well-known/x402.json`,
+      `- x402 Resource Index: ${url.origin}/.well-known/x402`,
+      `- OpenAPI 3.1 Spec: ${url.origin}/openapi.json`,
+      `- MCP Server Card: ${url.origin}/.well-known/mcp/server-card.json`,
+      `- A2A Agent Card: ${url.origin}/.well-known/agent-card.json`,
+    ].join("\n");
+    return new Response(llms, { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8", ...CORS_HEADERS } });
+  }
+
+  if (url.pathname === "/.well-known/x402" && request.method === "GET") {
+    return jsonResponse({
+      version: 1,
+      resources: [
+        `${url.origin}/v1/audit/github-issue`,
+        `${url.origin}/v1/audit/github-repo`,
+      ],
+      instructions: `x402 v2 Base Mainnet (${BASE_NETWORK}) USDC paid GitHub bounty & supply-chain auditor. Send GET requests to any resource above to receive HTTP 402 with PAYMENT-REQUIRED, inspect ${url.origin}/openapi.json for schemas and pricing, or connect via Streamable HTTP MCP at ${url.origin}/mcp.`,
+    });
+  }
+
+  if (url.pathname === "/openapi.json" && request.method === "GET") {
+    return jsonResponse(buildOpenApiSpec(url.origin));
+  }
+
+  if ((url.pathname === "/.well-known/mcp/server-card.json" || url.pathname === "/mcp/server-card") && request.method === "GET") {
+    return jsonResponse(buildServerCard(url.origin));
+  }
+
+  if (url.pathname === "/.well-known/agent-card.json" && request.method === "GET") {
+    return jsonResponse(buildAgentCard(url.origin));
+  }
+
+  if (url.pathname === "/.well-known/mcp.json") {
+    return jsonResponse({
+      name: "x402-bounty-shield",
+      version: "0.5.2",
+      transport: "streamable-http",
+      url: `${url.origin}/mcp`,
+      payment: { protocol: "x402", version: 2, network: BASE_NETWORK, asset: BASE_USDC, payTo: PAY_TO },
+      tools: MCP_TOOLS,
+    });
+  }
+
+  if (url.pathname === "/" || url.pathname === "/.well-known/x402.json" || url.pathname === "/.well-known/agent.json") {
+    return jsonResponse({
+      name: "x402-bounty-shield",
+      version: "0.5.2",
+      x402Version: 2,
+      description: "Anti-honeypot, escrow verification, prompt-injection, AI skill auditing, GitHub Actions, and npm/Python supply-chain screening API + Remote MCP for AI coding agents.",
+      network: BASE_NETWORK,
+      asset: BASE_USDC,
+      payTo: PAY_TO,
+      mcp_url: `${url.origin}/mcp`,
+      bazaarDiscoverable: true,
+      endpoints: [
+        {
+          method: "GET",
+          path: "/v1/audit/github-issue",
+          query: { owner: "string", repo: "string", number: "integer" },
+          price_usdc: "0.005",
+          description: BAZAAR_ISSUE_META.description,
+        },
+        {
+          method: "GET",
+          path: "/v1/audit/github-repo",
+          query: { owner: "string", repo: "string" },
+          price_usdc: "0.005",
+          description: BAZAAR_REPO_META.description,
+        },
+        {
+          method: "POST",
+          path: "/mcp",
+          description: "Streamable HTTP MCP server (free screen_bounty_text + x402-gated audit_github_issue, audit_github_repo, audit_agent_skill).",
+        },
+      ],
+    });
+  }
+
+  if (url.pathname === "/mcp") {
+    if (request.method === "POST") {
+      return handleMcpPost(request, env, facilitator, fetchFn);
+    }
+    return jsonResponse(
+      { error: "Method Not Allowed", allowed: ["POST", "OPTIONS"] },
+      405,
+      { Allow: "POST, OPTIONS" }
+    );
+  }
+
+  if (url.pathname === "/v1/audit/github-issue" || url.pathname === "/v1/audit/github-repo") {
+    const isIssue = url.pathname === "/v1/audit/github-issue";
+    const owner = url.searchParams.get("owner");
+    const repo = url.searchParams.get("repo");
+    const number = url.searchParams.get("number");
+    if (!owner || !repo || (isIssue && !number)) {
+      return jsonResponse(
+        { error: isIssue ? "Missing required query params: owner, repo, number" : "Missing required query params: owner, repo" },
+        400
+      );
+    }
+
+    const canonicalResourceUrl = `${url.origin}${url.pathname}`;
+    const meta = isIssue ? BAZAAR_ISSUE_META : BAZAAR_REPO_META;
+    const paymentHeader = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
+    if (!paymentHeader) {
+      return paymentRequiredResponse(canonicalResourceUrl, meta);
+    }
+
+    const settlement = await verifyAndSettle(paymentHeader, canonicalResourceUrl, facilitator, meta, fetchFn);
+    if (!settlement.ok) {
+      return jsonResponse({ error: "Invalid or unsettled x402 payment", detail: settlement.detail }, 402);
+    }
+
+    const token = env && env.GITHUB_TOKEN;
+    const result = isIssue
+      ? await auditGitHubIssue(owner, repo, number, token, fetchFn)
+      : await auditGitHubRepo(owner, repo, token, fetchFn);
+
+    return jsonResponse({ paid: true, result }, 200, {
+      "PAYMENT-RESPONSE": encodeBase64Json({ success: true, network: BASE_NETWORK, settlement: settlement.detail }),
+    });
+  }
+
+  return jsonResponse({ error: "Not Found" }, 404);
+}
+
 export default {
   async fetch(request, env) {
-    if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
-    }
-
-    const url = new URL(request.url);
-    const facilitator = (env && env.X402_FACILITATOR_URL) || FACILITATOR_URL;
-
-    if (url.pathname === "/health") {
-      return jsonResponse({
-        status: "ok",
-        service: "x402-bounty-shield",
-        version: "0.5.2",
-        x402Version: 2,
-        mcpEndpoint: `${url.origin}/mcp`,
-        network: BASE_NETWORK,
-        payTo: PAY_TO,
-      });
-    }
-
-    if (url.pathname === "/llms.txt") {
-      const llms = [
-        "# x402 Bounty Shield",
-        "",
-        "> Anti-honeypot, prompt-injection, AI skill, GitHub Actions, and npm/Python supply-chain security toolkit (Paid Remote MCP + x402 v2 Base Mainnet USDC).",
-        "",
-        `- Remote MCP (Streamable HTTP): ${url.origin}/mcp`,
-        `- Paid GitHub Issue Audit ($0.005 USDC): ${url.origin}/v1/audit/github-issue?owner=SigNoz&repo=signoz&number=99`,
-        `- Paid GitHub Repo Supply-Chain Audit ($0.005 USDC): ${url.origin}/v1/audit/github-repo?owner=importecuadorsa-maker&repo=x402-bounty-shield`,
-        `- Discovery Manifest: ${url.origin}/.well-known/x402.json`,
-      ].join("\n");
-      return new Response(llms, { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8", ...CORS_HEADERS } });
-    }
-
-    if (url.pathname === "/.well-known/mcp.json") {
-      return jsonResponse({
-        name: "x402-bounty-shield",
-        version: "0.5.2",
-        transport: "streamable-http",
-        url: `${url.origin}/mcp`,
-        payment: { protocol: "x402", version: 2, network: BASE_NETWORK, asset: BASE_USDC, payTo: PAY_TO },
-        tools: MCP_TOOLS,
-      });
-    }
-
-    if (url.pathname === "/" || url.pathname === "/.well-known/x402.json" || url.pathname === "/.well-known/agent.json") {
-      return jsonResponse({
-        name: "x402-bounty-shield",
-        version: "0.5.2",
-        x402Version: 2,
-        description: "Anti-honeypot, escrow verification, prompt-injection, AI skill auditing, GitHub Actions, and npm/Python supply-chain screening API + Remote MCP for AI coding agents.",
-        network: BASE_NETWORK,
-        asset: BASE_USDC,
-        payTo: PAY_TO,
-        mcp_url: `${url.origin}/mcp`,
-        bazaarDiscoverable: true,
-        endpoints: [
-          {
-            method: "GET",
-            path: "/v1/audit/github-issue",
-            query: { owner: "string", repo: "string", number: "integer" },
-            price_usdc: "0.005",
-            description: BAZAAR_ISSUE_META.description,
-          },
-          {
-            method: "GET",
-            path: "/v1/audit/github-repo",
-            query: { owner: "string", repo: "string" },
-            price_usdc: "0.005",
-            description: BAZAAR_REPO_META.description,
-          },
-          {
-            method: "POST",
-            path: "/mcp",
-            description: "Streamable HTTP MCP server (free screen_bounty_text + x402-gated audit_github_issue, audit_github_repo, audit_agent_skill).",
-          },
-        ],
-      });
-    }
-
-    if (url.pathname === "/mcp" && request.method === "POST") {
-      return handleMcpPost(request, env, facilitator);
-    }
-
-    if (url.pathname === "/v1/audit/github-issue" || url.pathname === "/v1/audit/github-repo") {
-      const isIssue = url.pathname === "/v1/audit/github-issue";
-      const owner = url.searchParams.get("owner");
-      const repo = url.searchParams.get("repo");
-      const number = url.searchParams.get("number");
-      if (!owner || !repo || (isIssue && !number)) {
-        return jsonResponse(
-          { error: isIssue ? "Missing required query params: owner, repo, number" : "Missing required query params: owner, repo" },
-          400
-        );
-      }
-
-      const canonicalResourceUrl = `${url.origin}${url.pathname}`;
-      const meta = isIssue ? BAZAAR_ISSUE_META : BAZAAR_REPO_META;
-      const paymentHeader = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
-      if (!paymentHeader) {
-        return paymentRequiredResponse(canonicalResourceUrl, meta);
-      }
-
-      const facilitator = (env && env.X402_FACILITATOR_URL) || FACILITATOR_URL;
-      const settlement = await verifyAndSettle(paymentHeader, canonicalResourceUrl, facilitator, meta);
-      if (!settlement.ok) {
-        return jsonResponse({ error: "Invalid or unsettled x402 payment", detail: settlement.detail }, 402);
-      }
-
-      const token = env && env.GITHUB_TOKEN;
-      const result = isIssue
-        ? await auditGitHubIssue(owner, repo, number, token)
-        : await auditGitHubRepo(owner, repo, token);
-
-      return jsonResponse({ paid: true, result }, 200, {
-        "PAYMENT-RESPONSE": encodeBase64Json({ success: true, network: BASE_NETWORK, settlement: settlement.detail }),
-      });
-    }
-
-    return jsonResponse({ error: "Not Found" }, 404);
+    return handleRequest(request, env);
   },
 };
