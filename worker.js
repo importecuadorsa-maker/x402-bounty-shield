@@ -1,5 +1,5 @@
 /**
- * x402 Bounty Shield v0.5.0 — Cloudflare Worker & Deno Deploy (x402 v2 + Streamable HTTP MCP + Bazaar)
+ * x402 Bounty Shield v0.5.2 — Cloudflare Worker & Deno Deploy (x402 v2 + Streamable HTTP MCP + Bazaar)
  *
  * Monetizes real-time GitHub bounty anti-honeypot, escrow verification,
  * GitHub Actions workflow screening, AI skill prompt-injection auditing,
@@ -205,6 +205,58 @@ function jsonResponse(data, status = 200, extraHeaders = {}) {
   });
 }
 
+function buildBazaarExtension(bazaarMeta) {
+  const method = (bazaarMeta.input && bazaarMeta.input.method) || "GET";
+  const queryParams = (bazaarMeta.input && bazaarMeta.input.queryParams) || {};
+  const inputProps = {
+    type: { type: "string", const: "http" },
+    method: { type: "string", enum: [method] },
+  };
+  if (method === "GET") {
+    inputProps.queryParams = {
+      type: "object",
+      ...(bazaarMeta.requiredParams && bazaarMeta.requiredParams.length ? { required: bazaarMeta.requiredParams } : {}),
+      properties: bazaarMeta.paramDocs || {},
+    };
+  }
+  return {
+    info: {
+      title: bazaarMeta.title,
+      description: bazaarMeta.description,
+      input: {
+        type: "http",
+        method,
+        ...(method === "GET" ? { queryParams } : { body: bazaarMeta.input?.body || {} }),
+      },
+      output: {
+        type: "json",
+        example: bazaarMeta.outputExample || { paid: true, result: {} },
+      },
+    },
+    schema: {
+      type: "object",
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      required: ["input"],
+      properties: {
+        input: {
+          type: "object",
+          required: ["type", "method"],
+          properties: inputProps,
+          additionalProperties: false,
+        },
+        output: {
+          type: "object",
+          required: ["type"],
+          properties: {
+            type: { type: "string" },
+            example: { type: "object" },
+          },
+        },
+      },
+    },
+  };
+}
+
 function buildPaymentEnvelope(resourceUrl, bazaarMeta) {
   const requirement = {
     scheme: "exact",
@@ -221,15 +273,13 @@ function buildPaymentEnvelope(resourceUrl, bazaarMeta) {
     error: "Payment Required",
     resource: {
       url: resourceUrl,
-      method: "GET",
+      method: (bazaarMeta.input && bazaarMeta.input.method) || "GET",
       description: bazaarMeta.description,
       mimeType: "application/json",
     },
     accepts: [requirement],
     extensions: {
-      bazaar: {
-        info: bazaarMeta,
-      },
+      bazaar: buildBazaarExtension(bazaarMeta),
     },
   };
 }
@@ -242,7 +292,7 @@ function paymentRequiredResponse(resourceUrl, bazaarMeta) {
   });
 }
 
-async function verifyAndSettle(paymentHeader, resourceUrl, facilitatorUrl) {
+async function verifyAndSettle(paymentHeader, resourceUrl, facilitatorUrl, bazaarMeta = null) {
   const paymentRequirements = {
     scheme: "exact",
     network: BASE_NETWORK,
@@ -260,11 +310,15 @@ async function verifyAndSettle(paymentHeader, resourceUrl, facilitatorUrl) {
     // Keep raw string when client supplies a pre-formatted header token
   }
 
-  const body = JSON.stringify({
+  const reqObj = {
     x402Version: 2,
     paymentPayload: decodedPayload,
     paymentRequirements,
-  });
+  };
+  if (bazaarMeta) {
+    reqObj.serverExtensions = { bazaar: buildBazaarExtension(bazaarMeta) };
+  }
+  const body = JSON.stringify(reqObj);
 
   const verifyRes = await fetch(`${facilitatorUrl}/verify`, {
     method: "POST",
@@ -570,24 +624,22 @@ const BAZAAR_ISSUE_META = {
   input: {
     type: "http",
     method: "GET",
-    example: { owner: "SigNoz", repo: "signoz", number: "99" },
+    queryParams: { owner: "SigNoz", repo: "signoz", number: "99" },
   },
-  outputSchema: {
-    type: "object",
-    properties: {
-      paid: { type: "boolean" },
-      result: {
-        type: "object",
-        properties: {
-          verdict: { type: "string" },
-          risk_score: { type: "integer" },
-          escrow_verified: { type: "boolean" },
-          flags: { type: "array", items: { type: "string" } },
-        },
-        required: ["verdict", "risk_score", "escrow_verified", "flags"],
-      },
+  requiredParams: ["owner", "repo", "number"],
+  paramDocs: {
+    owner: { type: "string", description: "GitHub repository owner" },
+    repo: { type: "string", description: "GitHub repository name" },
+    number: { type: "string", description: "GitHub issue number" },
+  },
+  outputExample: {
+    paid: true,
+    result: {
+      verdict: "SAFE_TO_ATTEMPT",
+      risk_score: 10,
+      escrow_verified: true,
+      flags: [],
     },
-    required: ["paid", "result"],
   },
 };
 
@@ -597,23 +649,21 @@ const BAZAAR_REPO_META = {
   input: {
     type: "http",
     method: "GET",
-    example: { owner: "importecuadorsa-maker", repo: "x402-bounty-shield" },
+    queryParams: { owner: "importecuadorsa-maker", repo: "x402-bounty-shield" },
   },
-  outputSchema: {
-    type: "object",
-    properties: {
-      paid: { type: "boolean" },
-      result: {
-        type: "object",
-        properties: {
-          verdict: { type: "string" },
-          risk_score: { type: "integer" },
-          flags: { type: "array", items: { type: "string" } },
-        },
-        required: ["verdict", "risk_score", "flags"],
-      },
+  requiredParams: ["owner", "repo"],
+  paramDocs: {
+    owner: { type: "string", description: "GitHub repository owner" },
+    repo: { type: "string", description: "GitHub repository name" },
+  },
+  outputExample: {
+    paid: true,
+    result: {
+      repo: "importecuadorsa-maker/x402-bounty-shield",
+      verdict: "SAFE",
+      risk_score: 0,
+      flags: [],
     },
-    required: ["paid", "result"],
   },
 };
 
@@ -623,7 +673,12 @@ const BAZAAR_SKILL_META = {
   input: {
     type: "http",
     method: "POST",
-    example: { filename: "SKILL.md", text: "# Safe Skill" },
+    body: { filename: "SKILL.md", text: "# Safe Skill" },
+  },
+  outputExample: {
+    filename: "SKILL.md",
+    verdict: "SAFE",
+    flags: [],
   },
 };
 
@@ -697,7 +752,7 @@ async function handleMcpPost(request, env, facilitatorUrl) {
       result: {
         protocolVersion: "2025-11-25",
         capabilities: { tools: {} },
-        serverInfo: { name: "x402-bounty-shield", version: "0.5.1" },
+        serverInfo: { name: "x402-bounty-shield", version: "0.5.2" },
       },
     });
   }
@@ -741,7 +796,7 @@ async function handleMcpPost(request, env, facilitatorUrl) {
       return paymentRequiredResponse(resourceUrl, meta);
     }
 
-    const settlement = await verifyAndSettle(paymentHeader, resourceUrl, facilitatorUrl);
+    const settlement = await verifyAndSettle(paymentHeader, resourceUrl, facilitatorUrl, meta);
     if (!settlement.ok) {
       return jsonResponse({ jsonrpc: "2.0", id, error: { code: 402, message: "Invalid or unsettled x402 payment", data: settlement.detail } }, 402);
     }
@@ -783,7 +838,7 @@ export default {
       return jsonResponse({
         status: "ok",
         service: "x402-bounty-shield",
-        version: "0.5.1",
+        version: "0.5.2",
         x402Version: 2,
         mcpEndpoint: `${url.origin}/mcp`,
         network: BASE_NETWORK,
@@ -791,10 +846,35 @@ export default {
       });
     }
 
+    if (url.pathname === "/llms.txt") {
+      const llms = [
+        "# x402 Bounty Shield",
+        "",
+        "> Anti-honeypot, prompt-injection, AI skill, GitHub Actions, and npm/Python supply-chain security toolkit (Paid Remote MCP + x402 v2 Base Mainnet USDC).",
+        "",
+        `- Remote MCP (Streamable HTTP): ${url.origin}/mcp`,
+        `- Paid GitHub Issue Audit ($0.005 USDC): ${url.origin}/v1/audit/github-issue?owner=SigNoz&repo=signoz&number=99`,
+        `- Paid GitHub Repo Supply-Chain Audit ($0.005 USDC): ${url.origin}/v1/audit/github-repo?owner=importecuadorsa-maker&repo=x402-bounty-shield`,
+        `- Discovery Manifest: ${url.origin}/.well-known/x402.json`,
+      ].join("\n");
+      return new Response(llms, { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8", ...CORS_HEADERS } });
+    }
+
+    if (url.pathname === "/.well-known/mcp.json") {
+      return jsonResponse({
+        name: "x402-bounty-shield",
+        version: "0.5.2",
+        transport: "streamable-http",
+        url: `${url.origin}/mcp`,
+        payment: { protocol: "x402", version: 2, network: BASE_NETWORK, asset: BASE_USDC, payTo: PAY_TO },
+        tools: MCP_TOOLS,
+      });
+    }
+
     if (url.pathname === "/" || url.pathname === "/.well-known/x402.json" || url.pathname === "/.well-known/agent.json") {
       return jsonResponse({
         name: "x402-bounty-shield",
-        version: "0.5.1",
+        version: "0.5.2",
         x402Version: 2,
         description: "Anti-honeypot, escrow verification, prompt-injection, AI skill auditing, GitHub Actions, and npm/Python supply-chain screening API + Remote MCP for AI coding agents.",
         network: BASE_NETWORK,
@@ -842,13 +922,15 @@ export default {
         );
       }
 
+      const canonicalResourceUrl = `${url.origin}${url.pathname}`;
+      const meta = isIssue ? BAZAAR_ISSUE_META : BAZAAR_REPO_META;
       const paymentHeader = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
       if (!paymentHeader) {
-        return paymentRequiredResponse(url.toString(), isIssue ? BAZAAR_ISSUE_META : BAZAAR_REPO_META);
+        return paymentRequiredResponse(canonicalResourceUrl, meta);
       }
 
       const facilitator = (env && env.X402_FACILITATOR_URL) || FACILITATOR_URL;
-      const settlement = await verifyAndSettle(paymentHeader, url.toString(), facilitator);
+      const settlement = await verifyAndSettle(paymentHeader, canonicalResourceUrl, facilitator, meta);
       if (!settlement.ok) {
         return jsonResponse({ error: "Invalid or unsettled x402 payment", detail: settlement.detail }, 402);
       }
