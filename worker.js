@@ -1106,18 +1106,26 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
     const owner = url.searchParams.get("owner");
     const repo = url.searchParams.get("repo");
     const number = url.searchParams.get("number");
+    const canonicalResourceUrl = `${url.origin}${url.pathname}`;
+    const meta = isIssue ? BAZAAR_ISSUE_META : BAZAAR_REPO_META;
+    const paymentHeader = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
+
+    if (!paymentHeader) {
+      const hasAnyParam = Boolean(owner || repo || (isIssue && number));
+      if (hasAnyParam && (!owner || !repo || (isIssue && !number))) {
+        return jsonResponse(
+          { error: isIssue ? "Missing required query params: owner, repo, number" : "Missing required query params: owner, repo" },
+          400
+        );
+      }
+      return paymentRequiredResponse(canonicalResourceUrl, meta);
+    }
+
     if (!owner || !repo || (isIssue && !number)) {
       return jsonResponse(
         { error: isIssue ? "Missing required query params: owner, repo, number" : "Missing required query params: owner, repo" },
         400
       );
-    }
-
-    const canonicalResourceUrl = `${url.origin}${url.pathname}`;
-    const meta = isIssue ? BAZAAR_ISSUE_META : BAZAAR_REPO_META;
-    const paymentHeader = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT");
-    if (!paymentHeader) {
-      return paymentRequiredResponse(canonicalResourceUrl, meta);
     }
 
     const settlement = await verifyAndSettle(paymentHeader, canonicalResourceUrl, facilitator, meta, fetchFn);
