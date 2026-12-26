@@ -238,15 +238,15 @@ Run `pytest -v` before opening a PR. Never hardcode API keys.
     assert main(["--skill-file", str(good_file)]) == 0
 
 
-def test_worker_js_parity_and_version_0_5_2():
+def test_worker_js_parity_and_version_0_5_3():
     root = Path(__file__).resolve().parent
     worker_src = (root / "worker.js").read_text(encoding="utf-8")
     deno_src = (root / "deno_main.ts").read_text(encoding="utf-8")
     server_json = (root / "server.json").read_text(encoding="utf-8")
 
-    assert 'version: "0.5.2"' in worker_src
-    assert "0.5.2" in deno_src
-    assert '"0.5.2"' in server_json
+    assert 'export const VERSION = "0.5.3";' in worker_src
+    assert "0.5.3" in deno_src
+    assert '"0.5.3"' in server_json
     assert "maxAmountRequired" not in worker_src
     assert "serverExtensions" in worker_src
     assert "buildBazaarExtension" in worker_src
@@ -275,7 +275,7 @@ def test_registry_manifests_and_interop_markers():
     assert server_doc["$schema"] == "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json"
     assert len(server_doc["description"]) <= 100
     assert server_doc["websiteUrl"] == "https://x402-bounty-shield.xiaolin-tools.workers.dev"
-    assert server_doc["version"] == "0.5.2"
+    assert server_doc["version"] == "0.5.3"
     assert glama_doc["$schema"] == "https://glama.ai/mcp/schemas/server.json"
     assert "importecuadorsa-maker" in glama_doc["maintainers"]
 
