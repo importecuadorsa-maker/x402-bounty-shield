@@ -1,5 +1,5 @@
 /**
- * x402 Bounty Shield v0.5.2 — Cloudflare Worker & Deno Deploy (x402 v2 + Streamable HTTP MCP + Bazaar)
+ * x402 Bounty Shield v0.5.3 — Cloudflare Worker & Deno Deploy (x402 v2 + Streamable HTTP MCP + Bazaar)
  *
  * Monetizes real-time GitHub bounty anti-honeypot, escrow verification,
  * GitHub Actions workflow screening, AI skill prompt-injection auditing,
@@ -15,10 +15,11 @@ export const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 export const BASE_NETWORK = "eip155:8453";
 const PRICE_ATOMIC = "5000"; // $0.005 USDC
 const PRICE_USD = "0.005";
-export const VERSION = "0.5.2";
+export const VERSION = "0.5.3";
 const SERVER_DESCRIPTION = "GitHub bounty anti-honeypot, escrow, workflow, skill & supply-chain auditor (Remote MCP + x402).";
 // Base Mainnet facilitator (do NOT use x402.org/facilitator on mainnet; that is Base Sepolia testnet only)
 const FACILITATOR_URL = "https://facilitator.payai.network";
+export const FALLBACK_FACILITATOR = "https://facilitator.ultravioletadao.xyz";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -316,7 +317,51 @@ function mcpPaymentRequiredResponse(id, resourceUrl, bazaarMeta, params = {}) {
   );
 }
 
-async function verifyAndSettle(paymentInput, resourceUrl, facilitatorUrl, bazaarMeta = null, fetchFn = fetch) {
+async function settleWithSingleFacilitator(facUrl, body, fetchFn) {
+  const headers = { "Content-Type": "application/json" };
+  let verifyRes;
+  try {
+    verifyRes = await fetchFn(`${facUrl}/verify`, { method: "POST", headers, body });
+  } catch (err) {
+    return { ok: false, retryable: true, detail: String(err) };
+  }
+  if (!verifyRes.ok) {
+    const txt = await verifyRes.text();
+    const retryable = verifyRes.status === 429 || verifyRes.status >= 500 || txt.includes("free_tier_exhausted");
+    return { ok: false, retryable, detail: txt };
+  }
+  const verifyData = await verifyRes.json();
+  if (verifyData.isValid === false || verifyData.valid === false) {
+    return { ok: false, retryable: JSON.stringify(verifyData).includes("free_tier_exhausted"), detail: verifyData };
+  }
+
+  let settleRes;
+  try {
+    settleRes = await fetchFn(`${facUrl}/settle`, { method: "POST", headers, body });
+  } catch (err) {
+    return { ok: false, retryable: true, detail: String(err) };
+  }
+  if (!settleRes.ok) {
+    const txt = await settleRes.text();
+    const retryable = settleRes.status === 429 || settleRes.status >= 500 || txt.includes("free_tier_exhausted");
+    return { ok: false, retryable, detail: txt };
+  }
+  const data = await settleRes.json();
+  const ok = Boolean(data.success || data.settled || data.valid || data.transaction);
+  if (!ok) {
+    return { ok: false, retryable: JSON.stringify(data).includes("free_tier_exhausted"), detail: data };
+  }
+  return { ok: true, facilitator: facUrl, detail: data };
+}
+
+export async function verifyAndSettle(
+  paymentInput,
+  resourceUrl,
+  facilitatorUrl,
+  bazaarMeta = null,
+  fetchFn = fetch,
+  fallbackUrl = FALLBACK_FACILITATOR
+) {
   const paymentRequirements = {
     scheme: "exact",
     network: BASE_NETWORK,
@@ -355,36 +400,17 @@ async function verifyAndSettle(paymentInput, resourceUrl, facilitatorUrl, bazaar
   }
   const body = JSON.stringify(reqObj);
 
-  const verifyRes = await fetchFn(`${facilitatorUrl}/verify`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body,
-  });
-  if (!verifyRes.ok) {
-    return { ok: false, detail: await verifyRes.text() };
+  const primary = await settleWithSingleFacilitator(facilitatorUrl, body, fetchFn);
+  if (primary.ok || !primary.retryable || !fallbackUrl || fallbackUrl === facilitatorUrl) {
+    return primary;
   }
-  const verifyData = await verifyRes.json();
-  if (verifyData.isValid === false || verifyData.valid === false) {
-    return { ok: false, detail: verifyData };
-  }
-
-  const settleRes = await fetchFn(`${facilitatorUrl}/settle`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body,
-  });
-  if (!settleRes.ok) {
-    return { ok: false, detail: await settleRes.text() };
-  }
-  const data = await settleRes.json();
-  const ok = Boolean(data.success || data.settled || data.valid || data.transaction);
-  return { ok, detail: data };
+  return settleWithSingleFacilitator(fallbackUrl, body, fetchFn);
 }
 
 function githubHeaders(githubToken) {
   const headers = {
     Accept: "application/vnd.github+json",
-    "User-Agent": "x402-bounty-shield/0.5.2",
+    "User-Agent": `x402-bounty-shield/${VERSION}`,
   };
   if (githubToken) headers.Authorization = `Bearer ${githubToken}`;
   return headers;
@@ -820,7 +846,7 @@ function buildOpenApiSpec(origin) {
     openapi: "3.1.0",
     info: {
       title: "x402 Bounty Shield",
-      version: "0.5.2",
+      version: VERSION,
       description: SERVER_DESCRIPTION,
     },
     servers: [{ url: origin }],
@@ -848,7 +874,7 @@ function buildServerCard(origin) {
     $schema: "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
     name: "io.github.importecuadorsa-maker/x402-bounty-shield",
     title: "x402 Bounty Shield",
-    version: "0.5.2",
+    version: VERSION,
     description: SERVER_DESCRIPTION,
     websiteUrl: origin,
     remotes: [{ type: "streamable-http", url: `${origin}/mcp` }],
@@ -860,7 +886,7 @@ function buildAgentCard(origin) {
     name: "x402 Bounty Shield",
     description: SERVER_DESCRIPTION,
     url: origin,
-    version: "0.5.2",
+    version: VERSION,
     capabilities: { streaming: false, pushNotifications: false },
     defaultInputModes: ["application/json"],
     defaultOutputModes: ["application/json"],
@@ -904,7 +930,7 @@ async function handleMcpPost(request, env, facilitatorUrl, fetchFn = fetch) {
       result: {
         protocolVersion: "2025-11-25",
         capabilities: { tools: {} },
-        serverInfo: { name: "x402-bounty-shield", version: "0.5.2" },
+        serverInfo: { name: "x402-bounty-shield", version: VERSION },
       },
     });
   }
@@ -949,7 +975,8 @@ async function handleMcpPost(request, env, facilitatorUrl, fetchFn = fetch) {
       return mcpPaymentRequiredResponse(id, resourceUrl, meta, params);
     }
 
-    const settlement = await verifyAndSettle(paymentInput, resourceUrl, facilitatorUrl, meta, fetchFn);
+    const fallbackUrl = (env && env.X402_FALLBACK_FACILITATOR) || FALLBACK_FACILITATOR;
+    const settlement = await verifyAndSettle(paymentInput, resourceUrl, facilitatorUrl, meta, fetchFn, fallbackUrl);
     if (!settlement.ok) {
       return jsonResponse({ jsonrpc: "2.0", id, error: { code: 402, message: "Invalid or unsettled x402 payment", data: settlement.detail } }, 402);
     }
@@ -990,12 +1017,13 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
 
   const url = new URL(request.url);
   const facilitator = (env && env.X402_FACILITATOR_URL) || FACILITATOR_URL;
+  const fallbackUrl = (env && env.X402_FALLBACK_FACILITATOR) || FALLBACK_FACILITATOR;
 
   if (url.pathname === "/health") {
     return jsonResponse({
       status: "ok",
       service: "x402-bounty-shield",
-      version: "0.5.2",
+      version: VERSION,
       x402Version: 2,
       mcpEndpoint: `${url.origin}/mcp`,
       network: BASE_NETWORK,
@@ -1047,7 +1075,7 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
   if (url.pathname === "/.well-known/mcp.json") {
     return jsonResponse({
       name: "x402-bounty-shield",
-      version: "0.5.2",
+      version: VERSION,
       transport: "streamable-http",
       url: `${url.origin}/mcp`,
       payment: { protocol: "x402", version: 2, network: BASE_NETWORK, asset: BASE_USDC, payTo: PAY_TO },
@@ -1058,7 +1086,7 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
   if (url.pathname === "/" || url.pathname === "/.well-known/x402.json" || url.pathname === "/.well-known/agent.json") {
     return jsonResponse({
       name: "x402-bounty-shield",
-      version: "0.5.2",
+      version: VERSION,
       x402Version: 2,
       description: "Anti-honeypot, escrow verification, prompt-injection, AI skill auditing, GitHub Actions, and npm/Python supply-chain screening API + Remote MCP for AI coding agents.",
       network: BASE_NETWORK,
@@ -1128,7 +1156,7 @@ export async function handleRequest(request, env = {}, fetchFn = fetch) {
       );
     }
 
-    const settlement = await verifyAndSettle(paymentHeader, canonicalResourceUrl, facilitator, meta, fetchFn);
+    const settlement = await verifyAndSettle(paymentHeader, canonicalResourceUrl, facilitator, meta, fetchFn, fallbackUrl);
     if (!settlement.ok) {
       return jsonResponse({ error: "Invalid or unsettled x402 payment", detail: settlement.detail }, 402);
     }
